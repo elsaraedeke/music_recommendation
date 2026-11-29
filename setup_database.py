@@ -1,4 +1,4 @@
-"""Create a compatible schema and import the catalog without overwriting data."""
+"""Set up the database without overwriting existing data."""
 import argparse
 import csv
 from pathlib import Path
@@ -8,6 +8,7 @@ import psycopg
 from psycopg import sql
 
 from db import get_connection
+from queries.recommend import METHOD_VERSIONS
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data" / "cleaned_data"
@@ -25,8 +26,7 @@ PRIMARY_KEYS = {
     "generation_batches": ("batch_id",), "recommendation_runs": ("run_id",),
     "recommendation_items": ("run_id", "track_id"),
 }
-# Required column types are intentionally independent of varchar length, so the
-# existing Neon schema's shorter track-id columns remain compatible.
+# Neon uses shorter varchar columns, so only the base type is checked here.
 REQUIRED_COLUMNS = {
     "artists": {"artist_id": "integer", "artist_name": "text"},
     "genres": {"genre_id": "integer", "genre_name": "character varying"},
@@ -58,7 +58,7 @@ FOREIGN_KEYS = {
 
 
 def validate_schema(conn):
-    """Reject incompatible existing tables instead of silently accepting them."""
+    """Check that existing tables support the application."""
     columns = conn.execute("""SELECT table_name, column_name, data_type, is_nullable, is_identity
         FROM information_schema.columns WHERE table_schema = 'public'""").fetchall()
     found = {(table, column): (kind, nullable, identity) for table, column, kind, nullable, identity in columns}
@@ -66,7 +66,7 @@ def validate_schema(conn):
         for column, kind in spec.items():
             actual = found.get((table, column))
             if actual is None or actual[0] != kind or actual[1] != "NO":
-                raise ValueError(f"Incompatible schema: {table}.{column} must be non-null {kind}; use a fresh database or an explicit migration.")
+                raise ValueError(f"Incompatible schema: {table}.{column} must be non-null {kind}. Use a fresh database or an explicit migration.")
     for table, column in [("history", "history_id"), ("recommendation_runs", "run_id")]:
         if found[table, column][2] != "YES":
             raise ValueError(f"Incompatible schema: {table}.{column} must be an identity column.")
@@ -94,21 +94,37 @@ def validate_schema(conn):
                            "recommendation_runs": 2, "recommendation_items": 2}.items():
         if sum(t == table and kind == "c" and valid for t, kind, _, _, _, valid in constraints) < minimum:
             raise ValueError(f"Incompatible schema: missing validated CHECK constraints on {table}.")
+    method_checks = conn.execute("""SELECT pg_get_expr(c.conbin, c.conrelid),
+        c.convalidated, c.conkey = ARRAY[a.attnum]
+        FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid
+        AND a.attname = 'method' AND a.attnum = ANY(c.conkey)
+        WHERE c.conrelid = 'public.recommendation_runs'::regclass AND c.contype = 'c'""").fetchall()
+    upgrade_message = ("Incompatible recommendation method constraint. "
+                       "Follow 'Update an existing database' in README.md.")
+    if not any(valid for _, valid, _ in method_checks) or not all(single for _, _, single in method_checks):
+        raise ValueError(upgrade_message)
+    # Evaluate the checks without inserting rows or advancing identity sequences.
+    # NOT VALID checks still apply to new rows. NULL passes a PostgreSQL CHECK.
+    checks = sql.SQL(" AND ").join(
+        sql.SQL("({}) IS NOT FALSE").format(sql.SQL(expression)) for expression, _, _ in method_checks)
+    methods = [*METHOD_VERSIONS.values(), "genre_v1", "__unsupported__"]
+    accepted = conn.execute(sql.SQL("SELECT method, {} FROM unnest({}::text[]) AS candidates(method)").format(
+        checks, sql.Literal(methods))).fetchall()
+    if any(allowed != (method != "__unsupported__") for method, allowed in accepted):
+        raise ValueError(upgrade_message)
 
 
 def initialize_schema(conn):
-    """Apply portable DDL transactionally; never drop or rewrite existing data."""
+    """Apply and validate the schema in one transaction."""
     with conn.transaction():
         conn.execute((BASE_DIR / "database" / "schema.sql").read_text(), prepare=False)
         validate_schema(conn)
 
 
 def import_catalog(conn, data_dir=DATA_DIR):
-    """Insert absent catalog keys; any changed existing value aborts the import.
+    """Stage and validate all CSVs before importing. Conflicts roll back the import.
 
-    Every source is staged and validated before insertion. The table locks keep
-    conflict detection and insertion atomic even against other catalog writers.
-    The caller can wrap this function in a larger transaction for a full rebuild.
+    Table locks prevent concurrent catalog edits during validation and loading.
     """
     data_dir = Path(data_dir)
     added = {}
@@ -122,7 +138,7 @@ def import_catalog(conn, data_dir=DATA_DIR):
             with source.open(newline="", encoding="utf-8") as stream:
                 header = next(csv.reader(stream), None)
             if header != list(columns):
-                raise ValueError(f"Unexpected columns in {source.name}: expected {list(columns)}; rerun normalization.")
+                raise ValueError(f"Unexpected columns in {source.name}: expected {list(columns)}. Rerun normalization.")
             stage = f"catalog_{table}_{uuid4().hex}"
             staged[table] = stage
             conn.execute(sql.SQL("CREATE TEMP TABLE {} (LIKE {} INCLUDING ALL) ON COMMIT DROP").format(
@@ -143,9 +159,8 @@ def import_catalog(conn, data_dir=DATA_DIR):
                 conflict = conn.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {} t JOIN {} s ON {} WHERE {})").format(
                     sql.Identifier("public", table), sql.Identifier(stage), match, different)).fetchone()[0]
                 if conflict:
-                    raise ValueError(f"Conflicting catalog data in {table}; no imported rows were committed. Use a fresh database or an explicit migration.")
-        # A valid foreign key alone does not ensure that every song has a tag.
-        # Require the exported primary pair as well as preserving other labels.
+                    raise ValueError(f"Conflicting catalog data in {table}. No imported rows were committed. Use a fresh database or an explicit migration.")
+        # Foreign keys don't guarantee that every song has its primary genre link.
         missing_primary = conn.execute(sql.SQL("""SELECT EXISTS (
             SELECT 1 FROM {} s
             LEFT JOIN {} sg ON sg.track_id = s.track_id AND sg.genre_id = s.genre_id
@@ -164,9 +179,9 @@ def import_catalog(conn, data_dir=DATA_DIR):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database-url", help="Explicit target URL; otherwise use DATABASE_URL/.env.")
+    parser.add_argument("--database-url", help="Database URL (default: DATABASE_URL/.env).")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
-    parser.add_argument("--skip-seed", action="store_true", help="Create/load the catalog without synthetic users/history/likes.")
+    parser.add_argument("--skip-seed", action="store_true", help="Load the catalog without demo users, plays, or likes.")
     args = parser.parse_args()
     from seed_data import seed
     connection = psycopg.connect(args.database_url, connect_timeout=15) if args.database_url else get_connection()
@@ -179,7 +194,7 @@ def main():
         print(f"{table}: {count} new rows")
     for name, count in seed_counts.items():
         print(f"synthetic {name}: {count} new rows")
-    print("Database setup complete; existing matching rows were preserved.")
+    print("Setup complete. Existing matching rows were kept.")
 
 
 if __name__ == "__main__":

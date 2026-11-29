@@ -1,5 +1,5 @@
--- Application DDL for PostgreSQL 16+. Safe to reapply; this is not a migration
--- that rewrites existing tables. setup_database.py validates compatibility.
+-- PostgreSQL 16+. Creates missing tables and replaces duration triggers.
+-- Existing table definitions stay unchanged. setup_database.py checks them.
 CREATE SCHEMA IF NOT EXISTS public;
 
 CREATE TABLE IF NOT EXISTS public.artists (
@@ -71,8 +71,7 @@ CREATE TABLE IF NOT EXISTS public.recommendation_items (
     UNIQUE (run_id, rank)
 );
 
--- Optional provenance/staging relation retained from the original schema.
--- The reproducible importer reads checked-in cleaned CSVs, not this table.
+-- Original staging table. Current setup imports the cleaned CSVs directly.
 CREATE TABLE IF NOT EXISTS public.spotify_raw (
     track_id text, track_name text, track_artist text, track_popularity text,
     track_album_id text, track_album_name text, track_album_release_date text,
@@ -87,7 +86,7 @@ LANGUAGE plpgsql VOLATILE AS $$
 DECLARE
     song_duration integer;
 BEGIN
-    -- Lock the referenced row while validating the cross-table invariant.
+    -- Prevent the song from being shortened while this listen is checked.
     SELECT duration_ms INTO song_duration FROM public.songs
     WHERE track_id = NEW.track_id FOR SHARE;
     IF NEW.listened_ms > song_duration THEN
@@ -108,7 +107,7 @@ BEGIN
         RAISE EXCEPTION 'Song-duration decreases require READ COMMITTED isolation'
             USING ERRCODE = '0A000', HINT = 'Retry the duration update in a READ COMMITTED transaction.';
     END IF;
-    -- UPDATE already locks this song, conflicting with history's FOR SHARE.
+    -- UPDATE holds the song lock until this transaction ends.
     IF EXISTS (SELECT 1 FROM public.history
                WHERE track_id = OLD.track_id AND listened_ms > NEW.duration_ms) THEN
         RAISE EXCEPTION 'Song duration cannot be shorter than an existing listen'

@@ -1,20 +1,18 @@
--- Standalone global examples: all users and dates, including partial listens.
--- The dashboard's parameterized user/date queries are in app.listening_data.
--- Divide by 60000.0 to retain fractional minutes; an empty total is zero.
+-- Examples cover all users and dates, including partial listens.
+-- app.listening_data applies the dashboard's listener and date filters.
 
--- 1. Total actual listening minutes.
+-- 1. Total listening minutes.
 SELECT COALESCE(SUM(listened_ms), 0) / 60000.0 AS total_min
 FROM public.history;
 
--- 2. Plays/minutes for one track. Replace this example ID as needed.
--- An unheard or unknown track produces no grouped row.
+-- 2. Plays and minutes for one track. Replace the example ID as needed.
 SELECT track_id, COUNT(*) AS times_played,
        SUM(listened_ms) / 60000.0 AS total_min
 FROM public.history
 WHERE track_id = '0017A6SJgTbfQVU2EtsPNo'
 GROUP BY track_id;
 
--- 3. Most-played track; listening time and ID break ties deterministically.
+-- 3. Most-played track. Minutes and track ID break ties.
 SELECT track_id, COUNT(*) AS times_played,
        SUM(listened_ms) / 60000.0 AS total_min
 FROM public.history
@@ -32,8 +30,7 @@ GROUP BY a.artist_id
 ORDER BY times_played DESC, total_min DESC, a.artist_id
 LIMIT 1;
 
--- 5. Most-played PRIMARY genre: each event belongs to songs.genre_id once.
--- This differs from the all-genre fractional attribution below.
+-- 5. Most-played primary genre, using songs.genre_id.
 SELECT g.genre_id, COUNT(*) AS times_played,
        SUM(h.listened_ms) / 60000.0 AS total_min
 FROM public.genres g
@@ -43,10 +40,9 @@ GROUP BY g.genre_id
 ORDER BY times_played DESC, total_min DESC, g.genre_id
 LIMIT 1;
 
--- 6. ALL-genre play share. Split one play across its labels, preventing
--- double counting. Missing bridge labels contribute to Uncategorized.
--- The dashboard splits listening MINUTES; this example splits PLAY counts.
--- Rounded percentages may differ slightly from 100 in total.
+-- 6. Share of plays across all genres. Split each play across its labels.
+-- Missing labels count as Uncategorized. The dashboard splits minutes instead.
+-- Rounded percentages may not add up to exactly 100.
 WITH genre_counts AS (
     SELECT track_id, COUNT(*) AS n
     FROM public.song_genres GROUP BY track_id

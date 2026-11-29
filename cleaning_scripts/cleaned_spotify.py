@@ -9,75 +9,10 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 df = pd.read_csv(RAW_FILE)
 
-print("===== DATASET OVERVIEW =====")
-print("Rows:", df.shape[0])
-print("Columns:", df.shape[1])
-
-print("\n===== FIRST 5 ROWS =====")
-print(df.head().to_string())
-
-print("\n===== COLUMN INFORMATION =====")
-df.info()
-
-print("\n===== MISSING VALUES =====")
-print(df.isnull().sum().to_string())
-
-print("\n===== DUPLICATES =====")
+print("Source rows:", len(df))
 print("Exact duplicate rows:", df.duplicated().sum())
 print("Repeated track IDs:", df.duplicated(subset=["track_id"]).sum())
 print("Unique tracks:", df["track_id"].nunique())
-
-print("\n===== GENRES =====")
-print(df["playlist_genre"].value_counts())
-
-print("\n===== SUBGENRES =====")
-print(df["playlist_subgenre"].value_counts())
-
-print("\n===== RELEASE DATE EXAMPLES =====")
-print(df["track_album_release_date"].value_counts().head(15))
-
-print("\n===== NUMERIC STATISTICS =====")
-print(df.describe().to_string())
-
-important_cols = [
-    "track_name",
-    "track_artist",
-    "track_album_name"
-]
-
-missing_rows = df[df[important_cols].isna().any(axis=1)]
-
-print("\n===== ROWS WITH MISSING VALUES =====")
-print(
-    missing_rows[
-        [
-            "track_id",
-            "track_name",
-            "track_artist",
-            "track_album_id",
-            "track_album_name"
-        ]
-    ].to_string(index=False)
-)
-
-print("\nTotal affected rows:", len(missing_rows))
-
-duplicate_tracks = df[
-    df.duplicated(subset=["track_id"], keep=False)
-].sort_values("track_id")
-
-print("\n===== EXAMPLE REPEATED TRACK IDS =====")
-print(
-    duplicate_tracks[
-        [
-            "track_id",
-            "track_name",
-            "track_artist",
-            "playlist_name",
-            "playlist_genre"
-        ]
-    ].head(20).to_string(index=False)
-)
 
 conflicts = df.groupby("track_id").agg(
     name_count=("track_name", "nunique"),
@@ -91,9 +26,7 @@ conflicting_tracks = conflicts[
     (conflicts["album_count"] > 1)
 ]
 
-print("\n===== TRACK METADATA CONFLICTS =====")
 print("Track IDs with conflicting metadata:", len(conflicting_tracks))
-print(conflicting_tracks.head(10))
 
 release_dates = df["track_album_release_date"].astype(str)
 
@@ -103,9 +36,6 @@ date_formats = {
     "YYYY-MM-DD": release_dates.str.fullmatch(r"\d{4}-\d{2}-\d{2}").sum()
 }
 
-print("\n===== RELEASE DATE FORMATS =====")
-print(date_formats)
-
 recognized = sum(date_formats.values())
 print("Unrecognized date formats:", len(df) - recognized)
 
@@ -114,7 +44,6 @@ playlist_conflicts = df.groupby("playlist_id").agg(
     subgenre_count=("playlist_subgenre", "nunique")
 )
 
-print("\n===== PLAYLIST GENRE CONFLICTS =====")
 print(
     "Playlists with multiple genres:",
     (playlist_conflicts["genre_count"] > 1).sum()
@@ -126,9 +55,6 @@ print(
 
 clean_df = df.copy()
 
-print("\n===== STARTING DATA CLEANING =====")
-print("Original rows:", len(clean_df))
-
 required_columns = [
     "track_id",
     "track_name",
@@ -139,7 +65,7 @@ required_columns = [
 
 clean_df = clean_df.dropna(subset=required_columns).copy()
 
-print("Rows after removing missing values:", len(clean_df))
+print("Rows with required fields:", len(clean_df))
 
 text_columns = [
     "track_id",
@@ -226,50 +152,6 @@ clean_df.to_csv(
     index=False
 )
 
-print("\n===== CLEANING COMPLETE =====")
-print("Original rows:", len(df))
 print("Cleaned rows:", len(clean_df))
 print("Unique tracks:", clean_df["track_id"].nunique())
-print("Cleaned CSV saved successfully!")
-
-playlist_check = clean_df.groupby("playlist_id").agg(
-    genre_count=("playlist_genre", "nunique"),
-    subgenre_count=("playlist_subgenre", "nunique")
-)
-
-conflicting_ids = playlist_check[
-    (playlist_check["genre_count"] > 1) |
-    (playlist_check["subgenre_count"] > 1)
-].index
-
-print("\n===== CONFLICTING PLAYLIST GENRES =====")
-
-print(
-    clean_df[
-        clean_df["playlist_id"].isin(conflicting_ids)
-    ][
-        [
-            "playlist_id",
-            "playlist_name",
-            "playlist_genre",
-            "playlist_subgenre"
-        ]
-    ]
-    .drop_duplicates()
-    .sort_values("playlist_id")
-    .to_string(index=False)
-)
-
-print("\n===== SHORT TRACKS =====")
-
-print(
-    clean_df.loc[
-        clean_df["duration_ms"] < 30000,
-        [
-            "track_id",
-            "track_name",
-            "track_artist",
-            "duration_ms"
-        ]
-    ].to_string(index=False)
-)
+print("Saved data/cleaned_data/spotify_cleaned.csv")

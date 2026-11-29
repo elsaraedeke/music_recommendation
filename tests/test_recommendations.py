@@ -1,8 +1,7 @@
-"""Recommendation integration checks against an empty disposable local database.
+"""Test recommendations in an empty local database.
 
-TEST_DATABASE_URL must name a localhost database ending in ``_test``. Each test
-creates its tiny catalog inside a transaction and rolls back all tables and rows.
-No project .env connection is used.
+Set TEST_DATABASE_URL to a localhost database ending in _test.
+Each test rolls back its schema and data. The project .env is not used.
 """
 
 import os
@@ -40,7 +39,7 @@ class RecommendationTests(unittest.TestCase):
         with psycopg.connect(cls.database_url, connect_timeout=10) as conn:
             tables = conn.execute("SELECT tablename FROM pg_tables WHERE schemaname='public'").fetchall()
             if tables:
-                raise RuntimeError("Use an empty test database; existing tables will never be dropped.")
+                raise RuntimeError("Use an empty test database. Existing tables will never be dropped.")
 
     def setUp(self):
         self.conn = psycopg.connect(self.database_url, connect_timeout=10)

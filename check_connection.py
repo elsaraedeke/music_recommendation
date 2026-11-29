@@ -16,7 +16,7 @@ def main() -> None:
             """
         ).fetchall()
 
-    print(f"Connected successfully to {database} as {role}.")
+    print(f"Connected to {database} as {role}.")
     print(f"TLS encrypted: {bool(ssl)}")
     print(f"Accessible tables: {len(tables)}")
     for schema, table in tables:

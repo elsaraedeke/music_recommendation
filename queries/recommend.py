@@ -1,4 +1,4 @@
-"""Generate and save a recommendation list atomically."""
+"""Generate and save a recommendation list in one transaction."""
 
 from datetime import datetime
 from pathlib import Path
@@ -8,10 +8,10 @@ METHOD_VERSIONS = {"genre": "genre_v2", "popularity": "popularity_v1"}
 
 
 def save_recommendations(conn, user_id, method, cutoff, k):
-    """Return the run ID; roll back the run and every item if any step fails.
+    """Return the run ID, rolling back the whole list on failure.
 
-    Joins an existing transaction using a savepoint, or commits its own transaction
-    when the connection is idle. The caller owns and closes the connection.
+    Use a savepoint if a transaction is open. Otherwise, commit a new transaction.
+    The caller closes the connection.
     """
     if method not in METHOD_VERSIONS:
         raise ValueError("Unknown recommendation method")

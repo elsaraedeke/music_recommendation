@@ -1,16 +1,14 @@
-# Recommendation quality: before and after
+# Recommendation quality
 
-The new genre ranker gives a full play one unit of evidence, regardless of track length. Partial plays contribute their completion fraction. Evidence is divided across genre labels; candidate averaging, popularity tie-breaking, unheard-song exclusion, and cold-start behavior stay the same. The current query fills short genre lists with remaining unheard songs ordered by popularity.
+We compare popularity, the original duration-weighted genre query, and the current genre query. The current query counts each full listen equally, weights partial listens by completion, and splits each listen across its genre labels. It averages genre weights for each candidate and fills remaining spots with popular unheard songs. This comparison includes both changes. It does not isolate completion weighting or repeat earlier model-selection experiments.
 
-This script compares three fixed queries: popularity, the original duration-weighted genre baseline, and the current completion-weighted genre query with popularity top-up. July–August is the validation window and September–October is the test window. The current comparison includes the top-up change; it does not isolate completion weighting or reproduce earlier model-selection experiments.
+July–August is the validation window. September–October is the test window. A relevant song was unheard before the cutoff and played to at least 80% completion in the following window. Precision divides hits by K, even for short lists. Recall and binary NDCG use the distinct relevant songs. Quality metrics are averaged equally across users with relevant songs. Other users are counted separately.
 
-A relevant item is a distinct future song, unheard before the cutoff, with at least one play reaching 80% completion. Precision divides by K even if fewer songs are returned; recall and binary NDCG use those relevant songs. Metrics are macro averages over eligible users. Users without relevant targets are excluded from quality metrics and counted separately.
-
-Coverage and list completeness include every requested user's list, including users without future targets. Catalog coverage is the number of distinct recommended songs divided by the entire catalog size. Full-list rate is the fraction of requests returning exactly K songs; mean returned is the mean list length. A small remaining unheard catalog can legitimately lower full-list rate. Empty cohorts have N/A rates; coverage is also N/A for an empty catalog.
+Coverage and list length include all users. Coverage divides distinct recommended songs by the full catalog size. Full-list rate measures requests returning K songs. Mean returned is the average list length. Lists can be shorter when fewer unheard songs remain. Empty groups have N/A rates, and an empty catalog has N/A coverage.
 
 ## Validation
 
-History before 2026-07-01T00:00:00+00:00; future activity before 2026-09-01T00:00:00+00:00.
+History before 2026-07-01T00:00:00+00:00. Future activity before 2026-09-01T00:00:00+00:00.
 
 | Group | Method | Eligible / users | Hits@10 | Precision@10 | Recall@10 | NDCG@10 |
 |---|---|---:|---:|---:|---:|---:|
@@ -40,7 +38,7 @@ Catalog denominator: 28,352 songs. Quality excludes users without relevant targe
 
 ## Test
 
-History before 2026-09-01T00:00:00+00:00; future activity before 2026-11-01T00:00:00+00:00.
+History before 2026-09-01T00:00:00+00:00. Future activity before 2026-11-01T00:00:00+00:00.
 
 | Group | Method | Eligible / users | Hits@10 | Precision@10 | Recall@10 | NDCG@10 |
 |---|---|---:|---:|---:|---:|---:|
@@ -70,9 +68,9 @@ Catalog denominator: 28,352 songs. Quality excludes users without relevant targe
 
 ## Limits
 
-- This is a small synthetic sample with few exact-track hits; differences are not evidence of statistical significance or real-user satisfaction.
-- The September–October period has already been inspected during development; this rerun is a regression comparison, not a newly untouched test set.
-- The generator selects favorite identities randomly and repeats them often. Already-heard favorites are intentionally excluded from discovery targets.
-- Catalog metadata is a fixed historical snapshot; no historical popularity snapshots are available.
-- Likes are not used. Synthetic initial likes were selected using the whole generation period, so their timestamps alone cannot prevent evaluation leakage.
-- The JSON stores input/query fingerprints and per-user targets/rankings. No database URL or credentials are saved.
+- This small synthetic sample has few exact-song hits. It does not establish statistical significance or real-user satisfaction.
+- We inspected the test period during development, so this rerun checks changes against known data.
+- The generator repeats randomly chosen favorites. Previously heard favorites are excluded from discovery targets.
+- Catalog popularity comes from one snapshot. Historical popularity scores are unavailable.
+- Likes are excluded because initial likes use the whole generation period and could reveal future activity.
+- JSON results contain input/query fingerprints and each user's targets and rankings, without connection credentials.

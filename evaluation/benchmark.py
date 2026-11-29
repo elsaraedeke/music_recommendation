@@ -1,7 +1,4 @@
-"""Small history-index experiment on an explicit disposable localhost database.
-
-Candidate indexes are rolled back. Run with --help for the required opt-in.
-"""
+"""Compare history indexes in a disposable local database, then roll them back."""
 import argparse
 import hashlib
 import ipaddress
@@ -76,7 +73,7 @@ def benchmark(conn, warmups=3, repeats=15):
     existing = conn.execute("SELECT tablename,indexname,indexdef FROM pg_indexes WHERE schemaname='public' ORDER BY tablename,indexname").fetchall()
     names = {name for name, _ in INDEXES.values()}
     if names & {row[1] for row in existing}:
-        raise ValueError("Candidate indexes already exist; use a fresh disposable rebuild.")
+        raise ValueError("Candidate indexes already exist. Use a fresh disposable rebuild.")
     counts = {table: conn.execute(f"SELECT COUNT(*) FROM public.{table}").fetchone()[0]
               for table in ["users", "songs", "history", "song_genres", "track_likes"]}
     user = conn.execute("SELECT user_id FROM public.history GROUP BY user_id ORDER BY COUNT(*) DESC,user_id LIMIT 1").fetchone()
@@ -93,7 +90,7 @@ def benchmark(conn, warmups=3, repeats=15):
                               "system": platform.system(), "architecture": platform.machine(), "settings": settings},
               "counts": counts, "history_heap_bytes": sizes[0], "baseline_history_index_bytes": sizes[1],
               "baseline_indexes": existing, "parameters": params, "warmups": warmups, "repeats": repeats,
-              "timing": "execute+fetchall client wall time; warm-cache local direct SQL; automatic prepare disabled",
+              "timing": "execute+fetchall client wall time, warm-cache local direct SQL, automatic prepare disabled",
               "query_sql": QUERIES, "query_sha256": {name: digest(sql) for name, sql in QUERIES.items()},
               "candidate_sql": {key: sql for key, (_, sql) in INDEXES.items()}, "phases": {}}
     for phase, keys in [("baseline", []), ("user_date", ["user_date"]), ("user_track_date", ["user_track_date"]), ("both", list(INDEXES))]:
@@ -119,11 +116,11 @@ def benchmark(conn, warmups=3, repeats=15):
 
 
 def markdown_report(report):
-    lines = ["# Starter history-index experiment", "",
-             f"PostgreSQL {report['environment']['postgres'] // 10000}.{report['environment']['postgres'] % 10000}; "
-             f"{report['counts']['history']:,} listening events; one active listener ({report['parameters']['user_id']}). "
+    lines = ["# History index experiment", "",
+             f"PostgreSQL {report['environment']['postgres'] // 10000}.{report['environment']['postgres'] % 10000}, "
+             f"{report['counts']['history']:,} listening events, one active listener ({report['parameters']['user_id']}). "
              f"Each query used {report['warmups']} warmups and {report['repeats']} timed executions per configuration. "
-             "Times include execute and fetchall on a local warm-cache connection, excluding Streamlit caching.", "",
+             "Times cover query execution and fetching all rows with a warm local database cache. Streamlit caching is excluded.", "",
              "| Configuration | Dashboard ms | History ms | Genre recommendations ms | Added index bytes |",
              "|---|---:|---:|---:|---:|"]
     for phase, values in report["phases"].items():
@@ -136,7 +133,7 @@ def markdown_report(report):
         for child in node.get("Plans", []):
             found.extend(history_nodes(child))
         return found
-    lines += ["", "History-access excerpts from the measured plans:", "", "```text"]
+    lines += ["", "History access in the query plans:", "", "```text"]
     for phase in ("baseline", "user_date"):
         nodes = history_nodes(report["phases"][phase]["queries"]["listening_history"]["plan"]["Plan"])
         lines.append(phase + ":")
@@ -144,12 +141,12 @@ def markdown_report(report):
             lines.append(f"  {node['Node Type']} {node.get('Index Name', '')}: "
                          f"rows={node['Actual Rows']}, filtered={node.get('Rows Removed by Filter', 0)}")
     lines += ["```", "", f"History heap: {report['history_heap_bytes']:,} bytes. "
-              "All result hashes matched, and all candidate indexes were rolled back. No index has been deployed by this experiment. "
-              "Compare the individual-index configurations before choosing both; small timing differences are not proof of a benefit. "
-              "An index does not guarantee sort elimination; inspect the complete plans.", "",
-              "The JSON includes complete EXPLAIN (ANALYZE, BUFFERS) plans, samples, SQL, parameters, settings, and index sizes. "
-              "Only one listener/date window and a fixed phase order were measured. No concurrency, remote latency, insert cost, "
-              "or significance test was evaluated. Teammates can extend these experiments before choosing deployment indexes.", "",
+              "All configurations returned identical results. The indexes were rolled back. None were deployed. "
+              "Small timing differences may be noise. Compare individual indexes before choosing both, and check the plans "
+              "to see whether sorting is still needed.", "",
+              "The JSON contains full EXPLAIN (ANALYZE, BUFFERS) plans, timings, SQL, parameters, settings, and index sizes. "
+              "This experiment uses one listener and date range, with configurations tested in a fixed order. "
+              "It does not measure concurrent use, network latency, insert cost, or statistical significance.", "",
               "Reproduce on a fresh local rebuild:", "", "```bash",
               "python -m evaluation.benchmark --database-url postgresql://localhost/music_benchmark --allow-index-changes", "```", ""]
     return "\n".join(lines)
@@ -178,7 +175,7 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, default=str) + "\n")
     args.output.with_suffix(".md").write_text(markdown_report(report))
-    print(f"Saved {args.output} and Markdown summary; candidate indexes rolled back.")
+    print(f"Saved {args.output} and Markdown summary. Candidate indexes rolled back.")
 
 
 if __name__ == "__main__":

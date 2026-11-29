@@ -1,8 +1,8 @@
-# Starter history-index experiment
+# History index experiment
 
-Preserved November 22, 2026 measurements at commit `63da6c2`. These precede genre v2's popularity top-up; rerun the benchmark before using these timings for the current recommendation query.
+Measured November 22, 2026 at commit `63da6c2`, before popular songs were used to fill short genre lists. Rerun the benchmark before citing these timings for the current recommendation query.
 
-PostgreSQL 16.14; 17,509 listening events; one active listener (341173). Each query used 3 warmups and 15 timed executions per configuration. Times include execute and fetchall on a local warm-cache connection, excluding Streamlit caching.
+PostgreSQL 16.14, 17,509 listening events, one active listener (341173). Each query used 3 warmups and 15 timed executions per configuration. Times cover query execution and fetching all rows with a warm local database cache. Streamlit caching is excluded.
 
 | Configuration | Dashboard ms | History ms | Genre recommendations ms | Added index bytes |
 |---|---:|---:|---:|---:|
@@ -11,7 +11,7 @@ PostgreSQL 16.14; 17,509 listening events; one active listener (341173). Each qu
 | user_track_date | 2.508 | 4.144 | 36.566 | 1,064,960 |
 | both | 2.490 | 4.254 | 36.356 | 1,794,048 |
 
-History-access excerpts from the measured plans:
+History access in the query plans:
 
 ```text
 baseline:
@@ -21,9 +21,9 @@ user_date:
   Bitmap Index Scan history_user_played_idx: rows=297, filtered=0
 ```
 
-History heap: 1,572,864 bytes. All result hashes matched, and all candidate indexes were rolled back. No index has been deployed by this experiment. Compare the individual-index configurations before choosing both; small timing differences are not proof of a benefit. An index does not guarantee sort elimination; inspect the complete plans.
+History heap: 1,572,864 bytes. All configurations returned identical results. The indexes were rolled back. None were deployed. Small timing differences may be noise. Compare individual indexes before choosing both, and check the plans to see whether sorting is still needed.
 
-The JSON includes complete EXPLAIN (ANALYZE, BUFFERS) plans, samples, SQL, parameters, settings, and index sizes. Only one listener/date window and a fixed phase order were measured. No concurrency, remote latency, insert cost, or significance test was evaluated. Teammates can extend these experiments before choosing deployment indexes.
+The JSON contains full EXPLAIN (ANALYZE, BUFFERS) plans, timings, SQL, parameters, settings, and index sizes. This experiment uses one listener and date range, with configurations tested in a fixed order. It does not measure concurrent use, network latency, insert cost, or statistical significance.
 
 Reproduce on a fresh local rebuild:
 
@@ -31,4 +31,4 @@ Reproduce on a fresh local rebuild:
 python -m evaluation.benchmark --database-url postgresql://localhost/music_benchmark --allow-index-changes
 ```
 
-In this run, the user/date index alone cut dashboard and history medians by about 25.5% and 18.8%. It used 729,088 bytes. Adding both indexes provided no additional median benefit and used 1,794,048 bytes, exceeding the 1,572,864-byte history heap. The history Sort remained; no deployment decision is implied.
+The user/date index reduced dashboard and history medians by about 25.5% and 18.8%, using 729,088 bytes. Both indexes together gave no further median benefit and used 1,794,048 bytes, more than the 1,572,864-byte history table. History results still required sorting. These results do not establish which indexes to deploy.

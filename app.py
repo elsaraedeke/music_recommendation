@@ -105,7 +105,7 @@ def change_like(user_id, track_id, liked, song, artist):
         timestamp = set_like(user_id, track_id, liked)
     except (psycopg.Error, ValueError, OSError):
         logger.exception("Could not change a like")
-        st.session_state[f"notice_{user_id}"] = ("error", "Couldn't confirm your change. Refresh to check your likes, then try again.")
+        st.session_state[f"notice_{user_id}"] = ("error", "Couldn't confirm the change. Refresh your likes before trying again.")
         return
     st.session_state[f"notice_{user_id}"] = ("success", f"{'Saved' if liked else 'Removed'} {song} {'to' if liked else 'from'} your likes.")
     st.session_state.pop(f"undo_{user_id}", None)
@@ -184,8 +184,6 @@ def track_list(data, user_id, liked_ids, section, scope=None):
             with title:
                 st.text(row["Song"])
             details = [row["Artist"]]
-            if "Reason" in row:
-                details.append(row["Reason"])
             if "Plays" in row:
                 plays = int(row["Plays"])
                 details.append(f"{plays} {'play' if plays == 1 else 'plays'}")
@@ -205,7 +203,7 @@ def track_list(data, user_id, liked_ids, section, scope=None):
 
 
 def activity_calendar(daily):
-    """Render the selected days as fixed-size Sunday-to-Saturday contribution cells."""
+    """Show daily plays in a Sunday-first calendar."""
     if daily.empty:
         return "<p>No dates selected.</p>"
     first, last = daily.index.min(), daily.index.max()
@@ -230,7 +228,7 @@ def activity_calendar(daily):
             continue
         events, minutes = int(daily.loc[day, "Events"]), float(daily.loc[day, "Minutes"])
         level = 0 if events == 0 else 1 if events == 1 else 2 if events <= 3 else 3 if events <= 6 else 4
-        description = escape(f"{day:%B %d, %Y} · {events} listening events · {minutes:.1f} minutes (UTC)", quote=True)
+        description = escape(f"{day:%B %d, %Y} · {events} plays · {minutes:.1f} minutes (UTC)", quote=True)
         pieces.append(f'<span class="activity-day activity-level-{level}" style="{position}" '
                       f'title="{description}"></span>')
     legend = "".join(f'<span class="activity-legend-item"><span class="activity-swatch activity-level-{level}" '
@@ -238,8 +236,8 @@ def activity_calendar(daily):
                      for level, label in enumerate(["0", "1", "2–3", "4–6", "7+"]))
     events, active_days = int(daily["Events"].sum()), int((daily["Events"] > 0).sum())
     summary = escape(f"Daily listening activity from {first:%B %d, %Y} to {last:%B %d, %Y}: "
-                     f"{events:,} listening events across {active_days:,} active days. "
-                     "Use Daily activity details below to inspect a date.", quote=True)
+                     f"{events:,} plays across {active_days:,} active days. "
+                     "Open Daily activity details below to choose a date.", quote=True)
     return f"""<style>
         .activity-calendar {{border:1px solid rgba(128,128,128,.22);border-radius:12px;padding:18px;}}
         .activity-scroll {{overflow-x:auto;padding:2px 24px 8px 0;}}
@@ -261,8 +259,8 @@ def activity_calendar(daily):
         </style><div class="activity-calendar" aria-label="Daily listening activity">
         <div role="img" aria-label="{summary}"><div class="activity-scroll" aria-hidden="true">
         <div class="activity-grid">{''.join(pieces)}</div></div></div>
-        <div class="activity-footer"><span>{events:,} listening events · {active_days:,} active days</span>
-        <span class="activity-legend">Events/day: {legend}</span></div></div>"""
+        <div class="activity-footer"><span>{events:,} plays · {active_days:,} active days</span>
+        <span class="activity-legend">Plays/day: {legend}</span></div></div>"""
 
 
 def ranking_chart(data, label, metric, title):
@@ -276,17 +274,17 @@ def ranking_chart(data, label, metric, title):
 
 def recommendations(user_id, cutoff, liked_ids):
     choice_key = f"saved_run_choice_{user_id}"
-    st.caption("Find songs you haven't heard, based on your listening.")
+    st.caption("Find songs you haven't heard. Lists save automatically.")
     with st.form("recommendations", border=False):
         generate = st.form_submit_button("Find songs", type="primary")
         with st.expander("Options"):
             method = st.selectbox("Recommend by", list(METHODS), format_func=METHODS.get)
             k = st.number_input("Number of songs", min_value=1, max_value=50, value=10)
-            st.caption("Genre uses how fully you listen to songs; popularity uses catalog scores. New listeners get popular picks. "
-                       "Popular songs fill any remaining spots. Lists save automatically. Hearts save favorites without changing recommendations.")
+            st.caption("Genre picks use how much of each song you hear. Popularity uses catalog scores. "
+                       "Popular songs fill gaps. New listeners get popular picks. Likes don't affect rankings.")
     if generate:
         try:
-            with st.spinner("Finding your next songs…"):
+            with st.spinner("Finding songs…"):
                 with get_connection() as conn:
                     run_id = save_recommendations(conn, user_id, method, cutoff, k)
                     count = conn.execute("SELECT COUNT(*) FROM public.recommendation_items WHERE run_id = %s", (run_id,)).fetchone()[0]
@@ -296,7 +294,7 @@ def recommendations(user_id, cutoff, liked_ids):
         except psycopg.errors.CheckViolation as error:
             logger.exception("Could not save recommendations")
             if error.diag.constraint_name == "recommendation_runs_method_check":
-                st.error("The database needs the recommendation version update. Ask the database owner to apply it, then try again.")
+                st.error("Ask the database owner to apply the recommendation update in the README, then try again.")
             else:
                 st.error("Couldn't save this list. Please try again.")
         except (psycopg.Error, ValueError, OSError):
@@ -308,7 +306,7 @@ def recommendations(user_id, cutoff, liked_ids):
             runs = conn.execute("""SELECT run_id, method, generated_at, history_cutoff, requested_k FROM public.recommendation_runs
                 WHERE user_id = %s ORDER BY generated_at DESC, run_id DESC""", (user_id,)).fetchall()
             if not runs:
-                st.info("Select Find songs to get your first picks.")
+                st.info("Choose Find songs to get started.")
                 return
             runs = {row[0]: row[1:] for row in runs}
             labels = {rid: f"List {len(runs) - i} · {row[1].astimezone(timezone.utc):%b %d, %Y} · "
@@ -321,59 +319,28 @@ def recommendations(user_id, cutoff, liked_ids):
                 run_id = st.selectbox("Choose a list", list(runs), key=key, format_func=labels.get)
             st.session_state[choice_key] = run_id
             saved_method, generated_at, saved_cutoff, requested_k = runs[run_id]
-            saved = conn.execute("""WITH genre_counts AS (
-                    SELECT track_id, COUNT(*) AS n FROM public.song_genres GROUP BY track_id
-                ), preferences AS (
-                    SELECT sg.genre_id,
-                           SUM(h.listened_ms::numeric / heard.duration_ms / gc.n) AS listening_time
-                    FROM public.history h JOIN public.song_genres sg ON sg.track_id = h.track_id
-                    JOIN public.songs heard ON heard.track_id = h.track_id
-                    JOIN genre_counts gc ON gc.track_id = h.track_id
-                    WHERE h.user_id = %s AND h.played_when < %s AND h.listened_ms > 0
-                    GROUP BY sg.genre_id
-                )
-                SELECT i.track_id, i.rank, s.track_name, a.artist_name, i.score,
-                    (SELECT g.genre_name FROM public.song_genres sg
-                     JOIN preferences p ON p.genre_id = sg.genre_id
-                     JOIN public.genres g ON g.genre_id = sg.genre_id
-                     WHERE sg.track_id = i.track_id
-                     ORDER BY p.listening_time DESC, g.genre_name LIMIT 1),
-                    EXISTS (SELECT 1 FROM preferences)
+            saved = conn.execute("""SELECT i.track_id, i.rank, s.track_name, a.artist_name, i.score
                 FROM public.recommendation_items i JOIN public.songs s ON s.track_id = i.track_id
                 JOIN public.artists a ON a.artist_id = s.artist_id
-                WHERE i.run_id = %s ORDER BY i.rank""", (user_id, saved_cutoff, run_id)).fetchall()
+                WHERE i.run_id = %s ORDER BY i.rank""", (run_id,)).fetchall()
     except (psycopg.Error, ValueError, OSError):
         logger.exception("Could not load saved recommendations")
-        st.error("Couldn't load your saved songs. Please try again.")
+        st.error("Couldn't load this saved list. Please try again.")
         st.button("Retry saved lists", key=f"retry_lists_{user_id}")
         return
     if not saved:
-        st.info("No new songs found. Try Popularity in Options." if saved_method == "genre_v1"
-                else "No unheard songs are available for this listener.")
+        st.info("This saved list contains no songs.")
         return
     if len(saved) < requested_k:
-        st.caption(f"This saved list contains {len(saved)} of {requested_k} requested songs.")
-    results = pd.DataFrame(saved, columns=["Track ID", "Rank", "Song", "Artist", "Score", "Matched genre", "Has preferences"])
+        st.caption(f"{len(saved)} of {requested_k} requested songs were saved.")
+    results = pd.DataFrame(saved, columns=["Track ID", "Rank", "Song", "Artist", "Score"])
     results["Score"] = results["Score"].astype(float)
-    if saved_method == "genre_v2":
-        results["Reason"] = results.apply(lambda row: "Popular pick · no genre history yet"
-            if not row["Has preferences"] else "Popular pick · fills your list"
-            if row["Score"] == 0 else f"Matches your {row['Matched genre']} listening"
-            if row["Matched genre"] else "Selected from your genre preferences", axis=1)
-    elif saved_method == "genre_v1":
-        results["Reason"] = "Saved genre recommendation · earlier scoring version"
-    elif saved_method == "popularity_v1":
-        results["Reason"] = "Popular in the music catalog"
-    else:
-        results["Reason"] = "From your saved recommendation list"
     track_list(results, user_id, liked_ids, f"recs_{run_id}")
     with st.expander("Details"):
         st.write(f"Run ID: {run_id} · Method: {saved_method} · Generated: {generated_at.astimezone(timezone.utc).isoformat()}")
         st.write(f"History cutoff: {saved_cutoff.astimezone(timezone.utc).isoformat()}")
-        st.caption("Scores reflect the scoring rules when a list was generated and aren't confidence percentages. "
-                   "Genre v2 weights plays by completion and fills remaining spots with popular songs; "
-                   "earlier lists keep their original scores and may use either previous scoring rule. Reasons are rebuilt from the current catalog "
-                   "and history before this list's cutoff. Editing those records can change reasons; saved scores stay fixed.")
+        st.caption("Order and scores are saved when the list is created. Compare scores only within this list. "
+                   "Choose Find songs to create a new list from your latest listening.")
         st.dataframe(results[["Rank", "Song", "Artist", "Score", "Track ID"]], hide_index=True)
 
 
@@ -439,7 +406,7 @@ def main():
         }
         </style>""")
     st.title("Your music")
-    st.caption("Listening stats, new discoveries, and songs you love. · Synthetic-data demo")
+    st.caption("Listening stats, recommendations, and favorites. · Demo with synthetic listeners")
     try:
         rows = listeners()
     except (psycopg.Error, ValueError, OSError):
@@ -448,7 +415,7 @@ def main():
         st.button("Retry connection", on_click=refresh_data)
         return
     if not rows:
-        st.info("No demo listeners are available yet. Load the project's seed data to get started.")
+        st.info("No listeners yet. Follow the README to load the demo data.")
         return
     users = {row[0]: row[1:] for row in rows}
     default = next((row[0] for row in rows if row[2]), rows[0][0])
@@ -478,13 +445,13 @@ def main():
                 end_date = right.date_input("Through", period[1], max_value=now.date(), key=f"through_{user_id}")
                 st.caption("Includes both days, in UTC.")
             if not start_date or not end_date or start_date > end_date:
-                st.error("In Date range, choose a start date on or before the end date.")
+                st.error("Choose both dates in Date range. The start date cannot be after the end date.")
                 return
             st.session_state[period_key] = (start_date, end_date)
             st.caption(f"{start_date:%b %d, %Y} – {end_date:%b %d, %Y}")
             start = datetime.combine(start_date, time.min, timezone.utc)
             end = datetime.combine(end_date + timedelta(days=1), time.min, timezone.utc)
-            with st.spinner("Loading your listening…"):
+            with st.spinner("Loading listening stats…"):
                 totals, daily, genres = listening_data(user_id, start, end)
             for column, label, value in zip(st.columns(3),
                 ["Minutes", "Plays", "Songs"], [f"{totals[0]:,.0f}", totals[1], totals[2]]):
@@ -519,7 +486,7 @@ def main():
                 st.subheader("Your top 5")
                 track_list(songs.head(5).drop(columns="Minutes"), user_id, liked_ids, "top", (start_date, end_date))
                 with st.expander("More stats"):
-                    st.caption("Plays include partial listens. Genre time is split across a song's playlist genre labels.")
+                    st.caption("Plays include partial listens. Listening time is shared across each song's playlist genres.")
                     trend = daily.resample("MS").sum().reset_index()
                     chart = alt.Chart(trend.assign(Month=trend["Date"].dt.strftime("%b %Y"))).mark_line(color=ACCENT, strokeWidth=3, point=True).encode(
                         x=alt.X("Month:O", title=None, sort=None, axis=alt.Axis(labelAngle=0, labelOverlap=True)),

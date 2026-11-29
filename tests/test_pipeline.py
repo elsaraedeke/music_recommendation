@@ -1,8 +1,4 @@
-"""Pipeline checks; database tests roll back their schema and fixture data.
-
-Set TEST_DATABASE_URL to an empty localhost database ending in _test. No project
-.env connection is used, and existing tables are never removed by these tests.
-"""
+"""Pipeline tests use an empty localhost *_test database and roll back all changes."""
 
 import csv
 import os
@@ -92,7 +88,7 @@ class PipelineDatabaseTests(unittest.TestCase):
             raise RuntimeError("Do not use hostaddr/service overrides for pipeline tests.")
         with psycopg.connect(cls.database_url, connect_timeout=10) as conn:
             if conn.execute("SELECT tablename FROM pg_tables WHERE schemaname='public'").fetchall():
-                raise RuntimeError("Use an empty test database; existing tables will never be dropped.")
+                raise RuntimeError("Use an empty test database. Existing tables will never be dropped.")
 
     def setUp(self):
         self.conn = psycopg.connect(self.database_url, connect_timeout=10)
@@ -118,6 +114,73 @@ class PipelineDatabaseTests(unittest.TestCase):
             (user_id,track_id,played_when,listened_ms)
             VALUES (%s,%s,'2026-08-01T12:00:00Z',%s) RETURNING history_id""",
             (user, track, listened)).fetchone()[0]
+
+    def test_schema_rejects_old_and_permissive_method_checks(self):
+        from setup_database import initialize_schema, validate_schema
+        self.load_catalog()
+        for expression in (
+            "method IN ('popularity_v1', 'genre_v1')",
+            "method <> 'genre_v2'",
+            "method IS NOT NULL",
+            "CASE WHEN method = 'genre_v2' THEN true ELSE NULL END",
+        ):
+            with self.subTest(expression=expression):
+                self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
+                self.conn.execute(f"ALTER TABLE public.recommendation_runs ADD CONSTRAINT recommendation_runs_method_check CHECK ({expression})")
+                with self.assertRaisesRegex(ValueError, "README.md"):
+                    initialize_schema(self.conn)
+                self.assertEqual(self.conn.execute("SELECT count(*) FROM public.songs").fetchone()[0], 4)
+        self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
+        self.conn.execute("ALTER TABLE public.recommendation_runs ADD CHECK (requested_k < 1000)")
+        with self.assertRaisesRegex(ValueError, "README.md"):
+            validate_schema(self.conn)
+
+    def test_schema_accepts_equivalent_method_check_without_changing_rows_or_sequence(self):
+        from setup_database import validate_schema
+        self.load_listener()
+        self.conn.execute("""INSERT INTO public.recommendation_runs (user_id,method,history_cutoff,requested_k)
+            VALUES (1,'genre_v1','2026-09-01T00:00:00Z',10)""")
+        self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
+        self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT supported_methods
+            CHECK (method='genre_v2' OR method='popularity_v1' OR method='genre_v1')""")
+        self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT method_family
+            CHECK (method LIKE 'genre_v%' OR method='popularity_v1')""")
+        rows = self.conn.execute("SELECT * FROM public.recommendation_runs").fetchall()
+        sequence = self.conn.execute("SELECT last_value,is_called FROM public.recommendation_runs_run_id_seq").fetchone()
+        validate_schema(self.conn)
+        self.assertEqual(self.conn.execute("SELECT * FROM public.recommendation_runs").fetchall(), rows)
+        self.assertEqual(self.conn.execute("SELECT last_value,is_called FROM public.recommendation_runs_run_id_seq").fetchone(), sequence)
+
+    def test_schema_rejects_conflicting_additional_method_checks(self):
+        from setup_database import validate_schema
+        self.load_catalog()
+        for expression, validity in (("method <> 'genre_v2'", ""), ("method <> 'genre_v2'", "NOT VALID"),
+                                     ("method <> 'genre_v2' OR requested_k=1", "")):
+            with self.subTest(expression=expression, validity=validity):
+                self.conn.execute(f"ALTER TABLE public.recommendation_runs ADD CONSTRAINT extra_method_check CHECK ({expression}) {validity}")
+                with self.assertRaisesRegex(ValueError, "README.md"):
+                    validate_schema(self.conn)
+                self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT extra_method_check")
+
+    def test_readme_method_upgrade_preserves_saved_lists_and_can_be_repeated(self):
+        from setup_database import BASE_DIR, validate_schema
+        self.load_listener()
+        self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
+        self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT recommendation_runs_method_check
+            CHECK (method IN ('popularity_v1','genre_v1'))""")
+        run_id = self.conn.execute("""INSERT INTO public.recommendation_runs (user_id,method,history_cutoff,requested_k)
+            VALUES (1,'genre_v1','2026-09-01T00:00:00Z',1) RETURNING run_id""").fetchone()[0]
+        self.conn.execute("INSERT INTO public.recommendation_items VALUES (%s,'track_a',1,0.5)", (run_id,))
+        upgrade = (BASE_DIR / "README.md").read_text().split("```sql\n", 1)[1].split("```", 1)[0]
+        # The test already owns the transaction. Keep its rollback boundary.
+        upgrade = upgrade.removeprefix("BEGIN;\n").removesuffix("COMMIT;\n")
+        for _ in range(2):
+            self.conn.execute(upgrade, prepare=False)
+            validate_schema(self.conn)
+        self.assertEqual(self.conn.execute("SELECT run_id,method FROM public.recommendation_runs").fetchall(), [(run_id, "genre_v1")])
+        self.assertEqual(self.conn.execute("SELECT run_id,track_id FROM public.recommendation_items").fetchall(), [(run_id, "track_a")])
+        self.conn.execute("""INSERT INTO public.recommendation_runs (user_id,method,history_cutoff,requested_k)
+            VALUES (1,'genre_v2','2026-09-01T00:00:00Z',1)""")
 
     def test_zero_partial_full_and_repeated_listens_are_valid(self):
         self.load_listener()

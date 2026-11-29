@@ -4,7 +4,7 @@ import psycopg
 from dotenv import load_dotenv
 
 def get_connection(*, read_only: bool = False) -> psycopg.Connection:
-    """Open a connection; use it in a with block to close it automatically."""
+    """Use with get_connection() to commit or roll back, then close."""
     load_dotenv(Path(__file__).resolve().with_name(".env"))
     database_url = os.environ.get("DATABASE_URL")
     if not database_url:

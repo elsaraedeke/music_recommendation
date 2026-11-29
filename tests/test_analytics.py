@@ -1,7 +1,7 @@
-"""Hand-calculated checks of the dashboard's actual SQL, without its UI cache.
+"""Check dashboard SQL against hand-calculated totals, bypassing the UI cache.
 
-Use an empty localhost database ending in ``_test`` via TEST_DATABASE_URL.
-Fixtures, schema creation, and all rows are rolled back after each test.
+Set TEST_DATABASE_URL to an empty localhost database ending in _test.
+Each test rolls back its schema and data.
 """
 
 import os
@@ -33,7 +33,7 @@ class AnalyticsTests(unittest.TestCase):
             raise RuntimeError("Do not use hostaddr/service overrides for analytics tests.")
         with psycopg.connect(cls.database_url, connect_timeout=10) as conn:
             if conn.execute("SELECT tablename FROM pg_tables WHERE schemaname='public'").fetchall():
-                raise RuntimeError("Use an empty test database; existing tables will never be dropped.")
+                raise RuntimeError("Use an empty test database. Existing tables will never be dropped.")
 
     def setUp(self):
         import app
@@ -68,7 +68,7 @@ class AnalyticsTests(unittest.TestCase):
                 (1, 'single', '2026-06-03T00:00:00Z', 180000),
                 (2, 'multi', '2026-05-01T12:00:00Z', 120000),
             ])
-        # The helper's context manager must not commit/close our fixture connection.
+        # Keep the fixture transaction open until the test rolls it back.
         connection_patch = patch.object(app, "get_connection", side_effect=lambda **kwargs: nullcontext(self.conn))
         connection_patch.start()
         self.addCleanup(connection_patch.stop)
@@ -136,6 +136,30 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual(float(results[0][0]["total_min"]), 13.5)
         self.assertAlmostEqual(sum(float(row["attributed_plays"]) for row in results[-1]), 9.0)
         self.assertAlmostEqual(sum(float(row["pct_of_plays"]) for row in results[-1]), 100.0, delta=0.02)
+
+    def test_saved_list_display_stays_consistent_after_history_and_genre_edits(self):
+        from queries.recommend import save_recommendations
+        from streamlit.testing.v1 import AppTest
+
+        save_recommendations(self.conn, 2, "genre", END, 2)
+        ui = AppTest.from_string("""
+from datetime import datetime, timezone
+import app
+app.recommendations(2, datetime(2026, 6, 3, tzinfo=timezone.utc), set())
+""").run()
+        self.assertFalse(ui.exception)
+        self.assertFalse(ui.error)
+        saved = ui.dataframe[0].value.copy()
+        captions = [caption.value for caption in ui.caption]
+        self.assertEqual(saved["Track ID"].tolist(), ["single", "untagged"])
+
+        self.conn.execute("DELETE FROM public.history WHERE user_id=2")
+        self.conn.execute("UPDATE public.genres SET genre_name='electronic' WHERE genre_id=1")
+        ui.run()
+        self.assertFalse(ui.exception)
+        self.assertFalse(ui.error)
+        pd.testing.assert_frame_equal(ui.dataframe[0].value, saved)
+        self.assertEqual([caption.value for caption in ui.caption], captions)
 
 
 if __name__ == "__main__":

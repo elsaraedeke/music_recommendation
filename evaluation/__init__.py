@@ -1,1 +1,1 @@
-"""Focused, read-only recommendation quality evaluation."""
+"""Recommendation evaluation and query benchmarks."""

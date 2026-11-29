@@ -1,8 +1,7 @@
 WITH genre_counts AS (
     SELECT track_id, COUNT(*) AS n FROM public.song_genres GROUP BY track_id
 ), preferences AS (
-    -- One complete listen contributes one unit, independent of song length.
-    -- Split that evidence across tags so multi-genre tracks are not counted twice.
+    -- Count full listens equally and split each listen across its genre labels.
     SELECT sg.genre_id,
            SUM(h.listened_ms::numeric / heard.duration_ms / gc.n) AS listening_time
     FROM public.history h
@@ -34,6 +33,6 @@ WITH genre_counts AS (
 SELECT s.track_id, s.track_name, a.artist_name, s.score
 FROM scored s
 JOIN public.artists a ON a.artist_id = s.artist_id
--- Zero-score songs fill any remaining slots by popularity after genre matches.
+-- Fill remaining spots with popular songs after ranking genre matches.
 ORDER BY s.score DESC, s.track_popularity DESC, s.track_id
 LIMIT %(k)s;

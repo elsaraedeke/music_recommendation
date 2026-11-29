@@ -1,4 +1,4 @@
--- Original main-branch genre ranker, retained only for before/after evaluation.
+-- Original duration-weighted ranker, kept for comparison.
 WITH genre_counts AS (
     SELECT track_id, COUNT(*) AS n FROM public.song_genres GROUP BY track_id
 ), preferences AS (

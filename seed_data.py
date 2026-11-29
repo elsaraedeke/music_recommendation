@@ -58,7 +58,7 @@ def generate_likes(events, catalog):
 
 
 def seed(conn=None):
-    """Seed atomically, optionally sharing setup's existing transaction."""
+    """Load demo data in one transaction. Setup can supply its connection."""
     if conn is None:
         with get_connection() as connection:
             return _seed(connection)

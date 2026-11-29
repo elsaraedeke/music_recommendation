@@ -1,4 +1,4 @@
-"""Hand-calculated evaluation checks; no database connection is required."""
+"""Hand-calculated evaluation checks. No database connection is required."""
 
 import unittest
 from datetime import datetime, timedelta, timezone

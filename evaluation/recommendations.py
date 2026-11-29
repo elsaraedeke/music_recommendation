@@ -1,8 +1,4 @@
-"""Compare the original genre ranker with completion weighting and popularity.
-
-Run: python -m evaluation.recommendations --database-url URL
-Reads an existing database without changing users, history, likes, or saved lists.
-"""
+"""Compare genre and popularity recommendations without changing the database."""
 
 import argparse
 import hashlib
@@ -42,7 +38,7 @@ def ranking_metrics(tracks, relevant, k=10):
 
 
 def listening_targets(users, durations, events, cutoff, end):
-    """Any prior event excludes a song; future targets need >=80% completion."""
+    """Any prior event excludes a song. Future targets need >=80% completion."""
     seen = {uid: set() for uid in users}
     future = {uid: set() for uid in users}
     for uid, track, played, listened in events:
@@ -54,7 +50,7 @@ def listening_targets(users, durations, events, cutoff, end):
 
 
 def summarize(per_user, methods, catalog_tracks, k):
-    """Quality uses eligible users; coverage and list completeness use all users."""
+    """Quality uses eligible users. Coverage and list completeness use all users."""
     summary = {}
     for group, members in {
         "all": per_user,
@@ -119,28 +115,24 @@ def evaluate(conn, cutoff, end, k=10):
 
 
 def markdown_report(report):
-    lines = ["# Recommendation quality: before and after", "",
-             "The new genre ranker gives a full play one unit of evidence, regardless of track length. "
-             "Partial plays contribute their completion fraction. Evidence is divided across genre labels; "
-             "candidate averaging, popularity tie-breaking, unheard-song exclusion, and cold-start behavior stay the same. "
-             "The current query fills short genre lists with remaining unheard songs ordered by popularity.", "",
-             "This script compares three fixed queries: popularity, the original duration-weighted genre baseline, "
-             "and the current completion-weighted genre query with popularity top-up. July–August is the validation "
-             "window and September–October is the test window. The current comparison includes the top-up change; "
-             "it does not isolate completion weighting or reproduce earlier model-selection experiments.", "",
-             "A relevant item is a distinct future song, unheard before the cutoff, with at least one "
-             "play reaching 80% completion. Precision divides by K even if fewer songs are returned; "
-             "recall and binary NDCG use those relevant songs. Metrics are macro averages over eligible users. "
-             "Users without relevant targets are excluded from quality metrics and counted separately.", "",
-             "Coverage and list completeness include every requested user's list, including users without future targets. "
-             "Catalog coverage is the number of distinct recommended songs divided by the entire catalog size. "
-             "Full-list rate is the fraction of requests returning exactly K songs; mean returned is the mean list length. "
-             "A small remaining unheard catalog can legitimately lower full-list rate. Empty cohorts have N/A rates; "
-             "coverage is also N/A for an empty catalog.", ""]
+    lines = ["# Recommendation quality", "",
+             "We compare popularity, the original duration-weighted genre query, and the current genre query. "
+             "The current query counts each full listen equally, weights partial listens by completion, and splits "
+             "each listen across its genre labels. It averages genre weights for each candidate and fills remaining "
+             "spots with popular unheard songs. This comparison includes both changes. It does not isolate completion "
+             "weighting or repeat earlier model-selection experiments.", "",
+             "July–August is the validation window. September–October is the test window. A relevant song was "
+             "unheard before the cutoff and played to at least 80% completion in the following window. "
+             "Precision divides hits by K, even for short lists. Recall and binary NDCG use the distinct relevant songs. "
+             "Quality metrics are averaged equally across users with relevant songs. Other users are counted separately.", "",
+             "Coverage and list length include all users. Coverage divides distinct recommended songs by the full "
+             "catalog size. Full-list rate measures requests returning K songs. Mean returned is the average list length. "
+             "Lists can be shorter when fewer unheard songs remain. Empty groups have N/A rates, and an empty catalog "
+             "has N/A coverage.", ""]
     for phase in ("validation", "test"):
         result = report[phase]
         k = result["k"]
-        lines += [f"## {phase.title()}", "", f"History before {result['cutoff']}; future activity before {result['end_exclusive']}.", "",
+        lines += [f"## {phase.title()}", "", f"History before {result['cutoff']}. Future activity before {result['end_exclusive']}.", "",
                   f"| Group | Method | Eligible / users | Hits@{k} | Precision@{k} | Recall@{k} | NDCG@{k} |",
                   "|---|---|---:|---:|---:|---:|---:|"]
         for group, methods in result["summary"].items():
@@ -158,18 +150,18 @@ def markdown_report(report):
                 lines.append(f"| {group} | {method} | {values['users']} | {values['distinct_recommended_tracks']} | {coverage} | {full} | {returned} |")
         lines.append("")
     lines += ["## Limits", "",
-              "- This is a small synthetic sample with few exact-track hits; differences are not evidence of statistical significance or real-user satisfaction.",
-              "- The September–October period has already been inspected during development; this rerun is a regression comparison, not a newly untouched test set.",
-              "- The generator selects favorite identities randomly and repeats them often. Already-heard favorites are intentionally excluded from discovery targets.",
-              "- Catalog metadata is a fixed historical snapshot; no historical popularity snapshots are available.",
-              "- Likes are not used. Synthetic initial likes were selected using the whole generation period, so their timestamps alone cannot prevent evaluation leakage.",
-              "- The JSON stores input/query fingerprints and per-user targets/rankings. No database URL or credentials are saved.", ""]
+              "- This small synthetic sample has few exact-song hits. It does not establish statistical significance or real-user satisfaction.",
+              "- We inspected the test period during development, so this rerun checks changes against known data.",
+              "- The generator repeats randomly chosen favorites. Previously heard favorites are excluded from discovery targets.",
+              "- Catalog popularity comes from one snapshot. Historical popularity scores are unavailable.",
+              "- Likes are excluded because initial likes use the whole generation period and could reveal future activity.",
+              "- JSON results contain input/query fingerprints and each user's targets and rankings, without connection credentials.", ""]
     return "\n".join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database-url", help="Existing database; defaults to project DATABASE_URL/.env; always read-only")
+    parser.add_argument("--database-url", help="Read-only connection (default: DATABASE_URL/.env)")
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--output", type=Path, default=ROOT / "evaluation/results/recommendation_quality.json")
     args = parser.parse_args()
@@ -185,7 +177,7 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     args.output.with_suffix(".md").write_text(markdown_report(report))
-    print(f"Wrote {args.output} and its Markdown summary (read-only evaluation).")
+    print(f"Saved {args.output} and its Markdown summary. Database unchanged.")
 
 
 if __name__ == "__main__":

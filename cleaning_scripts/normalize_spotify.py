@@ -1,4 +1,4 @@
-"""Build deterministic, validated catalog relations from cleaned playlist rows."""
+"""Build repeatable catalog CSVs from cleaned playlist data."""
 from pathlib import Path
 
 import pandas as pd
@@ -38,12 +38,12 @@ def normalize(data_dir=DATA_DIR):
     genres.insert(0, "genre_id", range(1, len(genres) + 1))
     genre_lookup = dict(zip(genres["genre_name"], genres["genre_id"]))
 
-    # Album artist is the modal track artist over distinct tracks; ties sort by name.
+    # Choose each album's most common artist across distinct tracks. Break ties by name.
     album_artists = df[["track_album_id", "track_id", "track_artist"]].drop_duplicates()
     album_artist_choice = (
         album_artists.groupby("track_album_id")["track_artist"].agg(most_common).reset_index()
     )
-    # Keep the established first-row metadata policy, preserving source file order.
+    # Use the first source row for each album's name and release date.
     albums = df[["track_album_id", "track_album_name", "track_album_release_date"]].drop_duplicates(
         subset=["track_album_id"]
     ).copy()
@@ -54,7 +54,7 @@ def normalize(data_dir=DATA_DIR):
         "track_album_release_date": "release_date",
     })[["album_id", "album_name", "release_date", "artist_id"]].sort_values("album_id").reset_index(drop=True)
 
-    # A primary label supports the original single-genre query examples.
+    # Keep a primary genre for the original single-genre queries.
     primary_genres = df.groupby("track_id")["playlist_genre"].agg(most_common).reset_index()
     subgenre_candidates = df.merge(primary_genres, on="track_id", how="inner", suffixes=("", "_selected"))
     subgenre_candidates = subgenre_candidates[
@@ -72,7 +72,7 @@ def normalize(data_dir=DATA_DIR):
         "track_id", "track_name", "artist_id", "track_popularity", "album_id", "genre_id", "subgenre", "duration_ms",
     ]].sort_values("track_id").reset_index(drop=True)
 
-    # Retain every distinct observed genre, rather than only the primary label.
+    # Keep every genre label found in the source playlists.
     song_genres = df[["track_id", "playlist_genre"]].drop_duplicates().copy()
     song_genres["genre_id"] = song_genres["playlist_genre"].map(genre_lookup)
     song_genres = song_genres[["track_id", "genre_id"]].sort_values(["track_id", "genre_id"]).reset_index(drop=True)
@@ -103,4 +103,4 @@ def normalize(data_dir=DATA_DIR):
 if __name__ == "__main__":
     for name, count in normalize().items():
         print(f"{name}: {count}")
-    print("Normalization complete; key, reference, and value validations passed.")
+    print("Catalog saved. Keys, references, and values checked.")
