@@ -173,9 +173,9 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
         self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT supported_methods
             CHECK (method='genre_v2' OR method='popularity_v1' OR method='genre_v1'
-                OR method='genre_v3' OR method='audio_v1')""")
+                OR method='genre_v3' OR method='audio_v1' OR method='audio_v2')""")
         self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT method_family
-            CHECK (method LIKE 'genre_v%' OR method='popularity_v1' OR method='audio_v1')""")
+            CHECK (method LIKE 'genre_v%' OR method='popularity_v1' OR method IN ('audio_v1','audio_v2'))""")
         rows = self.conn.execute("SELECT * FROM public.recommendation_runs").fetchall()
         sequence = self.conn.execute("SELECT last_value,is_called FROM public.recommendation_runs_run_id_seq").fetchone()
         validate_schema(self.conn)
@@ -214,6 +214,27 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT run_id,track_id FROM public.recommendation_items").fetchall(), [(run_id, "track_a")])
         self.conn.execute("""INSERT INTO public.recommendation_runs (user_id,method,history_cutoff,requested_k)
             VALUES (1,'audio_v1','2026-09-01T00:00:00Z',1)""")
+
+    def test_audio_upgrade_keeps_earlier_scores_and_accepts_new_runs(self):
+        from queries.recommend import save_recommendations
+        from setup_database import initialize_schema, validate_schema
+        self.load_listener()
+        self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
+        self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT recommendation_runs_method_check
+            CHECK (method IN ('popularity_v1','genre_v1','genre_v2','genre_v3','audio_v1'))""")
+        old_run = self.conn.execute("""INSERT INTO public.recommendation_runs
+            (user_id,method,history_cutoff,requested_k)
+            VALUES (1,'audio_v1','2026-09-01T00:00:00Z',1) RETURNING run_id""").fetchone()[0]
+        self.conn.execute("INSERT INTO public.recommendation_items VALUES (%s,'track_a',1,2.75)", (old_run,))
+        with self.assertRaisesRegex(ValueError, "README.md"):
+            validate_schema(self.conn)
+        for _ in range(2):
+            initialize_schema(self.conn, upgrade=True)
+        new_run = save_recommendations(self.conn, 1, "audio", datetime(2026, 9, 1, tzinfo=timezone.utc), 2)
+        self.assertEqual(self.conn.execute("""SELECT r.method,i.track_id,i.rank,i.score
+            FROM public.recommendation_runs r JOIN public.recommendation_items i USING(run_id)
+            WHERE r.run_id=%s""", (old_run,)).fetchone(), ("audio_v1", "track_a", 1, 2.75))
+        self.assertEqual(self.conn.execute("SELECT method FROM public.recommendation_runs WHERE run_id=%s", (new_run,)).fetchone()[0], "audio_v2")
 
     def test_unknown_duration_is_allowed_only_for_lastfm(self):
         self.load_listener()

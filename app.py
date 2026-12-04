@@ -16,6 +16,7 @@ METHODS = {"audio": "Audio similarity", "genre": "Genre preferences", "popularit
 SAVED_METHODS = {version: METHODS[method] for method, version in METHOD_VERSIONS.items()}
 SAVED_METHODS["genre_v1"] = "Genre preferences (earlier version)"
 SAVED_METHODS["genre_v2"] = "Genre preferences (earlier version)"
+SAVED_METHODS["audio_v1"] = "Audio similarity (earlier version)"
 LISTENS = """WITH listens AS (
     SELECT * FROM public.history WHERE user_id = %(user_id)s
     AND played_when >= %(start)s AND played_when < %(end)s
@@ -289,9 +290,9 @@ def recommendations(user_id, cutoff, liked_ids):
         with st.expander("Options"):
             method = st.selectbox("Recommend by", list(METHODS), format_func=METHODS.get)
             k = st.number_input("Number of songs", min_value=1, max_value=50, value=10)
-            st.caption("Audio similarity looks for a similar sound in your favorite genre. "
+            st.caption("Audio similarity compares three consistent audio traits from your history. "
                        "Genre preferences follow your listening history. Popularity uses catalog scores. "
-                       "We use genre or popular picks when needed. Last.fm plays count once because their duration is unknown. "
+                       "Genre or popular picks fill gaps. Last.fm plays count once because their duration is unknown. "
                        "Likes don't affect recommendations.")
     if generate:
         try:

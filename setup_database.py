@@ -117,7 +117,7 @@ def validate_schema(conn):
     # NOT VALID checks still apply to new rows. NULL passes a PostgreSQL CHECK.
     checks = sql.SQL(" AND ").join(
         sql.SQL("({}) IS NOT FALSE").format(sql.SQL(expression)) for expression, _, _ in method_checks)
-    methods = [*METHOD_VERSIONS.values(), "genre_v1", "genre_v2", "__unsupported__"]
+    methods = [*METHOD_VERSIONS.values(), "genre_v1", "genre_v2", "audio_v1", "__unsupported__"]
     accepted = conn.execute(sql.SQL("SELECT method, {} FROM unnest({}::text[]) AS candidates(method)").format(
         checks, sql.Literal(methods))).fetchall()
     if any(allowed != (method != "__unsupported__") for method, allowed in accepted):
@@ -142,7 +142,7 @@ def initialize_schema(conn, *, upgrade=False):
                 conn.execute("""ALTER TABLE public.recommendation_runs
                     DROP CONSTRAINT IF EXISTS recommendation_runs_method_check;
                     ALTER TABLE public.recommendation_runs ADD CONSTRAINT recommendation_runs_method_check
-                        CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2', 'genre_v3', 'audio_v1'));""", prepare=False)
+                        CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2', 'genre_v3', 'audio_v1', 'audio_v2'));""", prepare=False)
         elif conn.execute("SELECT to_regclass('public.history')").fetchone()[0]:
             if not conn.execute("""SELECT 1 FROM information_schema.columns
                 WHERE table_schema='public' AND table_name='history' AND column_name='source'""").fetchone():

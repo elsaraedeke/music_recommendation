@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 
-METHOD_VERSIONS = {"genre": "genre_v3", "popularity": "popularity_v1", "audio": "audio_v1"}
+METHOD_VERSIONS = {"genre": "genre_v3", "popularity": "popularity_v1", "audio": "audio_v2"}
 
 
 def candidate_query(method):
