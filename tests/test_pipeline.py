@@ -1,11 +1,14 @@
 """Pipeline tests use an empty localhost *_test database and roll back all changes."""
 
 import csv
+import io
 import os
 import tempfile
 import unittest
+from contextlib import nullcontext, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import pandas as pd
@@ -220,6 +223,81 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.conn.execute("""INSERT INTO public.history(user_id,track_id,played_when,listened_ms,source)
             VALUES (1,'track_a',CURRENT_TIMESTAMP,NULL,'lastfm')""")
         self.assertIsNone(self.conn.execute("SELECT listened_ms FROM public.history").fetchone()[0])
+
+    def test_upgrade_preserves_edits_and_adds_only_missing_matched_features(self):
+        from setup_database import upgrade_database
+        self.load_listener()
+        self.listen()
+        self.conn.execute("INSERT INTO public.track_likes VALUES (1,'track_a',CURRENT_TIMESTAMP)")
+        self.conn.execute("UPDATE public.albums SET release_date='1999-12' WHERE album_id='album_a'")
+        self.conn.execute("UPDATE public.songs SET track_name='Edited title' WHERE track_id='track_a'")
+        self.conn.execute("UPDATE public.song_features SET energy=.95 WHERE track_id='track_a'")
+        self.conn.execute("DELETE FROM public.song_features WHERE track_id IN ('track_b','track_c')")
+        self.conn.execute("DELETE FROM public.song_genres WHERE track_id='track_c'")
+        self.conn.execute("DELETE FROM public.songs WHERE track_id='track_c'")
+        tables = ("artists", "albums", "genres", "songs", "song_genres", "users", "history", "track_likes")
+        before = {table: self.conn.execute(f"SELECT * FROM public.{table} ORDER BY 1,2").fetchall()
+                  for table in tables}
+        source = self.data_dir / "spotify_cleaned.csv"
+        data = pd.read_csv(source)
+        data["energy"] = data["energy"].astype(object)
+        data.loc[data.track_id.isin(['track_a', 'track_c']), 'energy'] = 'not a number'
+        data.to_csv(source, index=False)
+
+        self.assertEqual(upgrade_database(self.conn, self.data_dir), {"song_features": 1})
+        self.assertEqual(upgrade_database(self.conn, self.data_dir), {"song_features": 0})
+        self.assertEqual({table: self.conn.execute(f"SELECT * FROM public.{table} ORDER BY 1,2").fetchall()
+                          for table in tables}, before)
+        self.assertEqual(self.conn.execute("SELECT track_id,energy FROM public.song_features ORDER BY track_id").fetchall(),
+                         [('track_a', .95), ('track_b', .6), ('track_d', .6)])
+
+    def test_invalid_missing_features_roll_back_schema_upgrade(self):
+        from setup_database import upgrade_database
+        self.load_listener()
+        self.listen()
+        self.conn.execute("DELETE FROM public.song_features WHERE track_id='track_b'")
+        self.conn.execute("ALTER TABLE public.history DROP COLUMN source")
+        self.conn.execute("ALTER TABLE public.history ALTER COLUMN listened_ms SET NOT NULL")
+        self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
+        self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT recommendation_runs_method_check
+            CHECK (method IN ('popularity_v1','genre_v1'))""")
+        constraint = """SELECT pg_get_constraintdef(oid) FROM pg_constraint
+            WHERE conrelid='public.recommendation_runs'::regclass AND conname='recommendation_runs_method_check'"""
+        previous = self.conn.execute(constraint).fetchone()[0]
+        source = self.data_dir / "spotify_cleaned.csv"
+        data = pd.read_csv(source)
+        data.loc[data.track_id == 'track_b', 'energy'] = 2
+        data.to_csv(source, index=False)
+
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            upgrade_database(self.conn, self.data_dir)
+        self.assertIsNone(self.conn.execute("""SELECT 1 FROM information_schema.columns
+            WHERE table_schema='public' AND table_name='history' AND column_name='source'""").fetchone())
+        self.assertEqual(self.conn.execute("""SELECT is_nullable FROM information_schema.columns
+            WHERE table_schema='public' AND table_name='history' AND column_name='listened_ms'""").fetchone()[0], 'NO')
+        self.assertEqual(self.conn.execute(constraint).fetchone()[0], previous)
+        self.assertEqual(self.conn.execute("SELECT listened_ms FROM public.history").fetchall(), [(30000,)])
+        self.assertIsNone(self.conn.execute("SELECT 1 FROM public.song_features WHERE track_id='track_b'").fetchone())
+
+    def test_upgrade_command_skips_catalog_files_and_demo_generation(self):
+        import setup_database
+        self.load_listener()
+        self.listen()
+        self.conn.execute("UPDATE public.albums SET album_name='Shared catalog edit' WHERE album_id='album_a'")
+        self.conn.execute("DELETE FROM public.song_features WHERE track_id='track_b'")
+        for table in setup_database.CATALOG:
+            (self.data_dir / f"{table}.csv").unlink()
+        output = io.StringIO()
+        with patch('sys.argv', ['setup_database.py', '--upgrade', '--data-dir', str(self.data_dir)]), \
+             patch.object(setup_database, 'get_connection', return_value=nullcontext(self.conn)), \
+             patch('seed_data.seed') as seed, redirect_stdout(output):
+            setup_database.main()
+            seed.assert_not_called()
+        self.assertIn('song_features: 1 new rows', output.getvalue())
+        self.assertEqual(self.conn.execute("SELECT album_name FROM public.albums WHERE album_id='album_a'").fetchone()[0],
+                         'Shared catalog edit')
+        self.assertEqual(self.conn.execute("SELECT user_id FROM public.users").fetchall(), [(1,)])
+        self.assertEqual(self.conn.execute("SELECT listened_ms FROM public.history").fetchall(), [(30000,)])
 
     def test_audio_features_load_repeatably_and_bad_values_roll_back_catalog(self):
         from setup_database import import_catalog

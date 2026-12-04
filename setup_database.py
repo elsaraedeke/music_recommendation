@@ -151,18 +151,28 @@ def initialize_schema(conn, *, upgrade=False):
         validate_schema(conn)
 
 
-def import_features(conn, data_dir):
+def import_features(conn, data_dir, *, missing_only=False):
     """Use the same first source row per song as the catalog normalizer."""
+    missing = None
+    if missing_only:
+        missing = {row[0] for row in conn.execute("""SELECT s.track_id FROM public.songs s
+            LEFT JOIN public.song_features f USING(track_id) WHERE f.track_id IS NULL""")}
+        if not missing:
+            return 0
     with (Path(data_dir) / "spotify_cleaned.csv").open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
         if not {"track_id", *FEATURES} <= set(reader.fieldnames or []):
             raise ValueError("spotify_cleaned.csv is missing audio features. Rerun data cleaning.")
         seen, records = set(), []
         for row in reader:
+            if missing is not None and row["track_id"] not in missing:
+                continue
             if row["track_id"] not in seen:
                 records.append((row["track_id"], *(float(row[column]) for column in FEATURES)))
                 seen.add(row["track_id"])
     if not records:
+        if missing_only:
+            return 0
         raise ValueError("No audio features found in spotify_cleaned.csv.")
     stage = sql.Identifier(f"audio_{uuid4().hex}")
     conn.execute(sql.SQL("CREATE TEMP TABLE {} (LIKE public.song_features INCLUDING ALL) ON COMMIT DROP").format(stage))
@@ -235,12 +245,21 @@ def import_catalog(conn, data_dir=DATA_DIR):
     return added
 
 
+def upgrade_database(conn, data_dir=DATA_DIR):
+    """Update tables and add missing audio features without reloading the catalog."""
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(341, 101)")
+        initialize_schema(conn, upgrade=True)
+        conn.execute("LOCK TABLE public.songs, public.song_features IN SHARE ROW EXCLUSIVE MODE")
+        return {"song_features": import_features(conn, data_dir, missing_only=True)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database-url", help="Database URL (default: DATABASE_URL/.env).")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--skip-seed", action="store_true", help="Load the catalog without demo users, plays, or likes.")
-    parser.add_argument("--upgrade", action="store_true", help="Update existing tables for audio recommendations and Last.fm.")
+    parser.add_argument("--upgrade", action="store_true", help="Update tables and add missing audio features. Keeps existing catalog and listener data.")
     parser.add_argument("--role", help="Use this database role for setup, such as project_developers.")
     args = parser.parse_args()
     from seed_data import seed
@@ -249,14 +268,18 @@ def main():
         with conn.transaction():
             if args.role:
                 conn.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(args.role)))
-            initialize_schema(conn, upgrade=args.upgrade)
-            counts = import_catalog(conn, args.data_dir)
-            seed_counts = seed(conn) if not args.skip_seed else {}
+            if args.upgrade:
+                counts = upgrade_database(conn, args.data_dir)
+                seed_counts = {}
+            else:
+                initialize_schema(conn)
+                counts = import_catalog(conn, args.data_dir)
+                seed_counts = seed(conn) if not args.skip_seed else {}
     for table, count in counts.items():
         print(f"{table}: {count} new rows")
     for name, count in seed_counts.items():
         print(f"synthetic {name}: {count} new rows")
-    print("Setup complete. Existing matching rows were kept.")
+    print("Setup complete. Existing records were kept.")
 
 
 if __name__ == "__main__":

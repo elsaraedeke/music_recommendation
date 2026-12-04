@@ -125,5 +125,6 @@ python setup_database.py --upgrade --skip-seed
 ```
 
 On shared Neon, add `--role project_developers` if your teammate role is a member of that group.
-The update loads audio features from `data/cleaned_data/spotify_cleaned.csv` and keeps existing history, likes, and saved lists.
+The update adds missing audio features for existing songs from `data/cleaned_data/spotify_cleaned.csv`.
+It keeps catalog edits, existing audio features, listeners, history, likes, and saved lists. It does not reload the catalog or generate demo data.
 It can be run again safely. Pulling Git changes does not update database tables.
