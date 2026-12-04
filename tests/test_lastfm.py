@@ -1,9 +1,11 @@
 """Last.fm imports use mocked HTTP and an empty localhost test database."""
 
 import io
+import importlib
 import json
 import os
 import unittest
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -29,6 +31,27 @@ def response(tracks, page=1, total_pages=1):
 
 def wire(payload):
     return io.BytesIO(json.dumps(payload).encode())
+
+
+class LastfmCommandTests(unittest.TestCase):
+    def test_importing_command_does_not_access_api_or_database(self):
+        with patch("lastfm.fetch_recent_tracks") as fetch, patch("db.get_connection") as connect:
+            module = importlib.import_module("import_csv")
+            importlib.reload(module)
+            fetch.assert_not_called()
+            connect.assert_not_called()
+        importlib.reload(module)
+
+    def test_api_failure_stops_command_before_database_access(self):
+        import import_csv
+        error_output = io.StringIO()
+        with patch.object(import_csv, "fetch_recent_tracks", side_effect=LastfmError("This history is private.")), \
+             patch.object(import_csv, "get_connection") as connect, redirect_stderr(error_output):
+            with self.assertRaises(SystemExit) as error:
+                import_csv.main(["listener"])
+            self.assertEqual(error.exception.code, 1)
+            connect.assert_not_called()
+        self.assertIn("This history is private.", error_output.getvalue())
 
 
 class LastfmRequestTests(unittest.TestCase):
@@ -137,6 +160,18 @@ class LastfmImportTests(unittest.TestCase):
         self.assertEqual((again["added"], again["already_imported"]), (0, 2))
         self.assertEqual(self.conn.execute("SELECT count(*) FROM public.users").fetchone()[0], 2)
         self.assertEqual(self.conn.execute("SELECT lastfm_username FROM public.lastfm_accounts").fetchall(), [("listener",)])
+
+    def test_command_uses_shared_importer_and_reports_results(self):
+        import import_csv
+        event = Scrobble("Artist A", "Song A", STAMP)
+        events = [event, event, Scrobble("Artist A", "Missing", STAMP), Scrobble("Artist A", "Same title", STAMP)]
+        output = io.StringIO()
+        with patch.object(import_csv, "fetch_recent_tracks", return_value=("canonical", events)), \
+             patch.object(import_csv, "get_connection", return_value=nullcontext(self.conn)), redirect_stdout(output):
+            import_csv.main(["Canonical"])
+        self.assertIn("saved 1 plays. 1 already imported, 1 unmatched, 1 ambiguous", output.getvalue())
+        self.assertEqual(self.conn.execute("SELECT lastfm_username FROM public.lastfm_accounts").fetchall(), [("canonical",)])
+        self.assertEqual(self.conn.execute("SELECT listened_ms,source FROM public.history").fetchall(), [(None, "lastfm")])
 
     def test_same_title_with_different_timestamps_remains_separate(self):
         later = datetime(2026, 1, 2, tzinfo=timezone.utc)

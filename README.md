@@ -74,6 +74,12 @@ The key owner needs an active Last.fm Pro subscription to read history under the
 [current API policy](https://support.last.fm/t/api-keys-will-require-pro-from-1st-december/121030).
 Restart the app, open **Import Last.fm**, and enter a public username.
 
+Or import from the terminal:
+
+```bash
+python import_csv.py YOUR_LASTFM_USERNAME
+```
+
 Each import checks up to 1,000 recent scrobbles and saves unambiguous artist and song matches in our catalog.
 Repeating an import adds no duplicates. Unmatched songs are reported and skipped.
 Last.fm does not provide listening duration. Imported plays count toward recommendations and play totals,
