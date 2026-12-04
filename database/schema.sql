@@ -1,6 +1,13 @@
 -- PostgreSQL 16+. Creates missing tables and replaces duration triggers.
 -- Existing table definitions stay unchanged. setup_database.py checks them.
-CREATE SCHEMA IF NOT EXISTS public;
+-- Check first so an existing schema does not require database CREATE permission.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'public') THEN
+        CREATE SCHEMA public;
+    END IF;
+END;
+$$;
 
 CREATE TABLE IF NOT EXISTS public.artists (
     artist_id integer PRIMARY KEY,
@@ -32,17 +39,38 @@ CREATE TABLE IF NOT EXISTS public.song_genres (
     genre_id integer NOT NULL REFERENCES public.genres(genre_id),
     PRIMARY KEY (track_id, genre_id)
 );
+CREATE TABLE IF NOT EXISTS public.song_features (
+    track_id varchar(300) PRIMARY KEY REFERENCES public.songs(track_id),
+    danceability double precision NOT NULL CHECK (danceability BETWEEN 0 AND 1),
+    energy double precision NOT NULL CHECK (energy BETWEEN 0 AND 1),
+    loudness double precision NOT NULL CHECK (loudness BETWEEN -60 AND 5),
+    speechiness double precision NOT NULL CHECK (speechiness BETWEEN 0 AND 1),
+    acousticness double precision NOT NULL CHECK (acousticness BETWEEN 0 AND 1),
+    instrumentalness double precision NOT NULL CHECK (instrumentalness BETWEEN 0 AND 1),
+    liveness double precision NOT NULL CHECK (liveness BETWEEN 0 AND 1),
+    valence double precision NOT NULL CHECK (valence BETWEEN 0 AND 1),
+    tempo double precision NOT NULL CHECK (tempo BETWEEN 0 AND 300)
+);
 CREATE TABLE IF NOT EXISTS public.users (
     user_id integer PRIMARY KEY,
     username varchar(100) NOT NULL
+);
+CREATE TABLE IF NOT EXISTS public.lastfm_accounts (
+    lastfm_username text PRIMARY KEY CHECK (lastfm_username = lower(lastfm_username)
+        AND length(lastfm_username) BETWEEN 1 AND 100),
+    user_id integer UNIQUE NOT NULL REFERENCES public.users(user_id)
 );
 CREATE TABLE IF NOT EXISTS public.history (
     user_id integer NOT NULL REFERENCES public.users(user_id),
     track_id varchar(50) NOT NULL REFERENCES public.songs(track_id),
     played_when timestamptz NOT NULL,
     history_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    listened_ms integer NOT NULL CHECK (listened_ms >= 0)
+    listened_ms integer CHECK (listened_ms >= 0),
+    source text NOT NULL DEFAULT 'local' CHECK (source IN ('local', 'lastfm')),
+    CONSTRAINT history_duration_known CHECK (source = 'lastfm' OR listened_ms IS NOT NULL)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS history_lastfm_event_key
+    ON public.history (user_id, track_id, played_when) WHERE source = 'lastfm';
 CREATE TABLE IF NOT EXISTS public.track_likes (
     user_id integer NOT NULL REFERENCES public.users(user_id),
     track_id varchar(50) NOT NULL REFERENCES public.songs(track_id),
@@ -57,7 +85,7 @@ CREATE TABLE IF NOT EXISTS public.generation_batches (
 CREATE TABLE IF NOT EXISTS public.recommendation_runs (
     run_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id integer NOT NULL REFERENCES public.users(user_id),
-    method text NOT NULL CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2')),
+    method text NOT NULL CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2', 'genre_v3', 'audio_v1')),
     generated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     history_cutoff timestamptz NOT NULL,
     requested_k integer NOT NULL CHECK (requested_k > 0)

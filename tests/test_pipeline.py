@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import pandas as pd
 import psycopg
@@ -13,6 +14,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 
 def cleaned_fixture(directory):
+    from setup_database import FEATURES
     columns = ["track_id", "track_name", "track_artist", "track_popularity",
                "track_album_id", "track_album_name", "track_album_release_date",
                "playlist_genre", "playlist_subgenre", "duration_ms"]
@@ -26,8 +28,8 @@ def cleaned_fixture(directory):
     ]
     with (Path(directory) / "spotify_cleaned.csv").open("w", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(columns)
-        writer.writerows(rows)
+        writer.writerow([*columns, *FEATURES])
+        writer.writerows([(*row, .5, .6, -12, .1, .2, .1, .2, .7, 120) for row in rows])
 
 
 def prepare_csvs(directory):
@@ -109,6 +111,31 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.load_catalog()
         self.conn.execute("INSERT INTO public.users VALUES (1, 'listener')")
 
+    def test_setup_and_upgrade_without_database_create_permission(self):
+        from psycopg import sql
+        from setup_database import import_catalog, initialize_schema
+        if not self.conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname=current_user").fetchone()[0]:
+            self.skipTest("The permission regression needs a local superuser to create a temporary role.")
+        role = sql.Identifier(f"setup_test_{uuid4().hex}")
+        self.conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(role))
+        self.conn.execute(sql.SQL("GRANT USAGE, CREATE ON SCHEMA public TO {}").format(role))
+        self.conn.execute(sql.SQL("SET LOCAL ROLE {}").format(role))
+        self.assertFalse(self.conn.execute(
+            "SELECT has_database_privilege(current_user,current_database(),'CREATE')").fetchone()[0])
+        # Reproduce the original failure even though public already exists.
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            with self.conn.transaction():
+                self.conn.execute("CREATE SCHEMA IF NOT EXISTS public")
+        initialize_schema(self.conn)
+        self.assertEqual(import_catalog(self.conn, self.data_dir)["songs"], 4)
+        self.conn.execute("INSERT INTO public.users VALUES (1,'listener')")
+        self.listen()
+        self.conn.execute("ALTER TABLE public.history DROP COLUMN source")
+        self.conn.execute("ALTER TABLE public.history ALTER COLUMN listened_ms SET NOT NULL")
+        initialize_schema(self.conn, upgrade=True)
+        self.assertTrue(all(count == 0 for count in import_catalog(self.conn, self.data_dir).values()))
+        self.assertEqual(self.conn.execute("SELECT listened_ms,source FROM public.history").fetchall(), [(30000, 'local')])
+
     def listen(self, track="track_a", listened=30000, user=1):
         return self.conn.execute("""INSERT INTO public.history
             (user_id,track_id,played_when,listened_ms)
@@ -142,9 +169,10 @@ class PipelineDatabaseTests(unittest.TestCase):
             VALUES (1,'genre_v1','2026-09-01T00:00:00Z',10)""")
         self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
         self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT supported_methods
-            CHECK (method='genre_v2' OR method='popularity_v1' OR method='genre_v1')""")
+            CHECK (method='genre_v2' OR method='popularity_v1' OR method='genre_v1'
+                OR method='genre_v3' OR method='audio_v1')""")
         self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT method_family
-            CHECK (method LIKE 'genre_v%' OR method='popularity_v1')""")
+            CHECK (method LIKE 'genre_v%' OR method='popularity_v1' OR method='audio_v1')""")
         rows = self.conn.execute("SELECT * FROM public.recommendation_runs").fetchall()
         sequence = self.conn.execute("SELECT last_value,is_called FROM public.recommendation_runs_run_id_seq").fetchone()
         validate_schema(self.conn)
@@ -162,25 +190,50 @@ class PipelineDatabaseTests(unittest.TestCase):
                     validate_schema(self.conn)
                 self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT extra_method_check")
 
-    def test_readme_method_upgrade_preserves_saved_lists_and_can_be_repeated(self):
-        from setup_database import BASE_DIR, validate_schema
+    def test_upgrade_preserves_saved_lists_and_history_and_can_be_repeated(self):
+        from setup_database import initialize_schema
         self.load_listener()
+        self.listen()
+        self.conn.execute("ALTER TABLE public.history DROP COLUMN source")
+        self.conn.execute("ALTER TABLE public.history ALTER COLUMN listened_ms SET NOT NULL")
         self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
         self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT recommendation_runs_method_check
             CHECK (method IN ('popularity_v1','genre_v1'))""")
         run_id = self.conn.execute("""INSERT INTO public.recommendation_runs (user_id,method,history_cutoff,requested_k)
             VALUES (1,'genre_v1','2026-09-01T00:00:00Z',1) RETURNING run_id""").fetchone()[0]
         self.conn.execute("INSERT INTO public.recommendation_items VALUES (%s,'track_a',1,0.5)", (run_id,))
-        upgrade = (BASE_DIR / "README.md").read_text().split("```sql\n", 1)[1].split("```", 1)[0]
-        # The test already owns the transaction. Keep its rollback boundary.
-        upgrade = upgrade.removeprefix("BEGIN;\n").removesuffix("COMMIT;\n")
+        with self.assertRaisesRegex(ValueError, "README.md"):
+            initialize_schema(self.conn)
         for _ in range(2):
-            self.conn.execute(upgrade, prepare=False)
-            validate_schema(self.conn)
+            initialize_schema(self.conn, upgrade=True)
+        self.assertEqual(self.conn.execute("SELECT listened_ms,source FROM public.history").fetchall(), [(30000, "local")])
         self.assertEqual(self.conn.execute("SELECT run_id,method FROM public.recommendation_runs").fetchall(), [(run_id, "genre_v1")])
         self.assertEqual(self.conn.execute("SELECT run_id,track_id FROM public.recommendation_items").fetchall(), [(run_id, "track_a")])
         self.conn.execute("""INSERT INTO public.recommendation_runs (user_id,method,history_cutoff,requested_k)
-            VALUES (1,'genre_v2','2026-09-01T00:00:00Z',1)""")
+            VALUES (1,'audio_v1','2026-09-01T00:00:00Z',1)""")
+
+    def test_unknown_duration_is_allowed_only_for_lastfm(self):
+        self.load_listener()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            with self.conn.transaction():
+                self.listen(listened=None)
+        self.conn.execute("""INSERT INTO public.history(user_id,track_id,played_when,listened_ms,source)
+            VALUES (1,'track_a',CURRENT_TIMESTAMP,NULL,'lastfm')""")
+        self.assertIsNone(self.conn.execute("SELECT listened_ms FROM public.history").fetchone()[0])
+
+    def test_audio_features_load_repeatably_and_bad_values_roll_back_catalog(self):
+        from setup_database import import_catalog
+        self.load_catalog()
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM public.song_features").fetchone()[0], 4)
+        self.assertEqual(import_catalog(self.conn, self.data_dir)["song_features"], 0)
+        source = Path(self.data_dir, "spotify_cleaned.csv")
+        data = pd.read_csv(source)
+        for invalid in (float('nan'), float('inf'), 1.1):
+            data.loc[data.track_id == 'track_a', 'energy'] = invalid
+            data.to_csv(source, index=False)
+            with self.assertRaises((ValueError, psycopg.errors.CheckViolation)):
+                import_catalog(self.conn, self.data_dir)
+        self.assertEqual(self.conn.execute("SELECT energy FROM public.song_features WHERE track_id='track_a'").fetchone()[0], .6)
 
     def test_zero_partial_full_and_repeated_listens_are_valid(self):
         self.load_listener()
@@ -297,7 +350,7 @@ class PipelineDatabaseTests(unittest.TestCase):
     def test_catalog_rerun_preserves_rows_without_duplicates(self):
         from setup_database import import_catalog
         first = self.load_catalog()
-        self.assertEqual(first, {"artists": 2, "genres": 2, "albums": 2, "songs": 4, "song_genres": 5})
+        self.assertEqual(first, {"artists": 2, "genres": 2, "albums": 2, "songs": 4, "song_genres": 5, "song_features": 4})
         self.assertTrue(all(count == 0 for count in import_catalog(self.conn, self.data_dir).values()))
         self.assertEqual(self.conn.execute("SELECT count(*) FROM public.songs").fetchone()[0], 4)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM public.song_genres").fetchone()[0], 5)

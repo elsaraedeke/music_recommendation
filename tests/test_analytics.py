@@ -161,6 +161,74 @@ app.recommendations(2, datetime(2026, 6, 3, tzinfo=timezone.utc), set())
         pd.testing.assert_frame_equal(ui.dataframe[0].value, saved)
         self.assertEqual([caption.value for caption in ui.caption], captions)
 
+    def test_scrobbles_count_as_plays_without_inventing_listening_time(self):
+        self.conn.execute("""INSERT INTO public.history
+            (user_id,track_id,played_when,listened_ms,source)
+            VALUES (1,'multi','2026-05-02T12:00:00Z',NULL,'lastfm')""")
+        totals, daily, genres = self.listening_data(1, START, END)
+        self.assertEqual(tuple(map(float, totals)), (6.5, 7.0, 3.0, 2.0))
+        self.assertEqual(daily["Unknown"].sum(), 1)
+        self.assertEqual(daily.loc[pd.Timestamp("2026-05-02"), "Events"], 1)
+        self.assertAlmostEqual(daily["Minutes"].sum(), 6.5)
+        self.assertAlmostEqual(genres["Minutes"].sum(), 6.5)
+        self.assertAlmostEqual(genres["Plays"].sum(), 7.0)
+        history = self.listening_data(1, START, END, "History")
+        unknown = history[history["Played at (UTC)"] == datetime(2026, 5, 2, 12)]
+        self.assertTrue(unknown[["Minutes", "Completion (%)"]].isna().all().all())
+
+    def test_lastfm_import_from_empty_listeners_selects_profile_and_handles_unknown_time(self):
+        import app
+        from lastfm import Scrobble
+        from streamlit.testing.v1 import AppTest
+
+        self.conn.execute("DELETE FROM public.history")
+        self.conn.execute("DELETE FROM public.users")
+        app.refresh_data()
+        self.addCleanup(app.refresh_data)
+        scrobbles = [Scrobble("Alpha", "Multi", START), Scrobble("Beta", "Single", END)]
+        with patch.object(app, "fetch_recent_tracks", return_value=("fixture", scrobbles)):
+            ui = AppTest.from_string("import app\napp.main()").run()
+            self.assertFalse(ui.exception)
+            self.assertTrue(any("No listeners yet" in item.value for item in ui.info))
+            next(field for field in ui.text_input if field.label == "Last.fm username").input("fixture")
+            next(button for button in ui.button if button.label == "Import history").click().run()
+            self.assertFalse(ui.exception)
+            self.assertFalse(ui.error)
+            user_id = self.conn.execute("SELECT user_id FROM public.lastfm_accounts").fetchone()[0]
+            self.assertEqual(ui.selectbox(key="listener").value, user_id)
+            self.assertEqual({metric.label: metric.value for metric in ui.metric},
+                             {"Known minutes": "Unavailable", "Plays": "2", "Songs": "2"})
+            captions = [caption.value for caption in ui.caption]
+            self.assertTrue(any("Listening time unavailable" in caption for caption in captions))
+            self.assertFalse(any("nan" in caption.lower() for caption in captions))
+            self.assertFalse(any("% completed" in caption for caption in captions))
+            self.assertEqual(self.conn.execute("SELECT count(*),count(listened_ms) FROM public.history").fetchone(), (2, 0))
+
+            next(button for button in ui.button if button.label == "Import history").click().run()
+            self.assertFalse(ui.exception)
+            self.assertFalse(ui.error)
+            self.assertEqual(self.conn.execute("SELECT count(*) FROM public.history").fetchone()[0], 2)
+            self.assertTrue(any("2 were already imported" in item.value for item in ui.success))
+
+    def test_lastfm_error_keeps_listener_and_history(self):
+        import app
+        from lastfm import LastfmError
+        from streamlit.testing.v1 import AppTest
+
+        app.refresh_data()
+        self.addCleanup(app.refresh_data)
+        ui = AppTest.from_string("import app\napp.main()").run()
+        selected = ui.selectbox(key="listener").value
+        before = self.conn.execute("SELECT count(*) FROM public.history").fetchone()[0]
+        with patch.object(app, "fetch_recent_tracks", side_effect=LastfmError("This Last.fm history is private.")):
+            next(field for field in ui.text_input if field.label == "Last.fm username").input("private-user")
+            next(button for button in ui.button if button.label == "Import history").click().run()
+        self.assertFalse(ui.exception)
+        self.assertEqual([error.value for error in ui.error], ["This Last.fm history is private."])
+        self.assertEqual(ui.selectbox(key="listener").value, selected)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM public.history").fetchone()[0], before)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM public.lastfm_accounts").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

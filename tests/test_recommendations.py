@@ -12,7 +12,7 @@ from pathlib import Path
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
-from queries.recommend import METHOD_VERSIONS, save_recommendations
+from queries.recommend import METHOD_VERSIONS, candidate_query, save_recommendations
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,8 +62,73 @@ class RecommendationTests(unittest.TestCase):
             VALUES (%s,%s,%s,%s)""", (user, track, played, listened))
 
     def recommend(self, method="genre", user=1, cutoff=CUTOFF, k=10):
-        query = (ROOT / "queries" / f"{method}_candidates.sql").read_text()
-        return self.conn.execute(query, {"user_id": user, "cutoff": cutoff, "k": k}).fetchall()
+        return self.conn.execute(candidate_query(method), {"user_id": user, "cutoff": cutoff, "k": k}).fetchall()
+
+    def features(self, track, danceability=0.5, energy=0.5, loudness=-27.5, others=0.5, tempo=150):
+        self.conn.execute("""INSERT INTO public.song_features
+            (track_id,danceability,energy,loudness,speechiness,acousticness,instrumentalness,liveness,valence,tempo)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (track, danceability, energy, loudness, others, others, others, others, others, tempo))
+
+    def test_audio_uses_three_consistent_normalized_features_in_favorite_genre(self):
+        for track in ("heard_a", "heard_b", "close", "far", "missing"):
+            self.song(track, popularity=99 if track == "far" else 1)
+        self.song("other_genre", genres=(2,), popularity=100)
+        self.features("heard_a", danceability=0.4, others=0, tempo=0)
+        self.features("heard_b", danceability=0.6, others=1, tempo=300)
+        self.features("close", others=1, tempo=300)
+        self.features("far", danceability=0.9, energy=0.9, loudness=5)
+        self.features("other_genre")
+        self.listen("heard_a")
+        self.listen("heard_b")
+        rows = self.recommend("audio")
+        self.assertEqual([row[0] for row in rows], ["close", "far", "missing", "other_genre"])
+        self.assertEqual(float(rows[0][3]), 3)
+        self.assertGreater(rows[1][3], rows[2][3])
+        self.assertEqual(rows, self.recommend("audio"))
+        self.listen("other_genre", played="2026-09-03T12:00:00Z")
+        self.assertEqual(rows, self.recommend("audio"))
+
+    def test_audio_falls_back_when_history_or_features_are_missing(self):
+        self.song("heard")
+        self.song("popular", genres=(2,), popularity=99)
+        self.song("match", popularity=1)
+        self.assertEqual(self.recommend("audio"), self.recommend("popularity"))
+        self.assertEqual(self.recommend("audio", user=999), [])
+        self.listen("heard")
+        self.assertEqual(self.recommend("audio"), self.recommend("genre"))
+
+    def test_cutoff_clamps_partial_listens_for_genre_and_audio(self):
+        self.song("heard_a")
+        self.song("heard_b", genres=(2,))
+        self.song("candidate_a")
+        self.song("candidate_b", genres=(2,))
+        self.listen("heard_a")
+        self.listen("heard_b", played="2026-08-31T23:59:00Z")
+        for method in ("genre", "audio"):
+            with self.subTest(method=method):
+                rows = self.recommend(method)
+                self.assertEqual([row[0] for row in rows], ["candidate_a", "candidate_b"])
+                self.assertAlmostEqual(float(rows[0][3]), 0.75)
+                self.assertAlmostEqual(float(rows[1][3]), 0.25)
+
+    def test_scrobbles_contribute_preferences_without_inventing_duration(self):
+        self.song("partial")
+        self.song("scrobbled", genres=(2,))
+        self.song("candidate_a")
+        self.song("candidate_b", genres=(2,))
+        self.listen("partial", listened=90000)
+        self.conn.execute("""INSERT INTO public.history
+            (user_id,track_id,played_when,listened_ms,source)
+            VALUES (1,'scrobbled','2026-08-01T12:00:00Z',NULL,'lastfm')""")
+        for track in ("partial", "scrobbled", "candidate_a", "candidate_b"):
+            self.features(track)
+        for method in ("genre", "audio"):
+            with self.subTest(method=method):
+                rows = self.recommend(method)
+                self.assertEqual([row[0] for row in rows], ["candidate_b", "candidate_a"])
+        self.assertIsNone(self.conn.execute("""SELECT listened_ms FROM public.history
+            WHERE track_id = 'scrobbled'""").fetchone()[0])
 
     def test_cold_start_matches_popularity_and_unknown_user_has_no_results(self):
         self.song("popular", popularity=99)

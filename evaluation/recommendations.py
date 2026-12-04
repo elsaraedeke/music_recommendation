@@ -1,4 +1,4 @@
-"""Compare genre and popularity recommendations without changing the database."""
+"""Compare recommendation methods without changing the database."""
 
 import argparse
 import hashlib
@@ -7,10 +7,12 @@ from datetime import datetime, timezone
 from math import log2
 from pathlib import Path
 from statistics import mean
+from time import perf_counter
 
 import psycopg
 
 from db import get_connection
+from queries.recommend import candidate_query
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,8 +46,10 @@ def listening_targets(users, durations, events, cutoff, end):
     for uid, track, played, listened in events:
         if played < cutoff:
             seen[uid].add(track)
-        elif played < end and listened * 5 >= durations[track] * 4:
-            future[uid].add(track)
+        elif played < end and listened is not None:
+            observed = min(listened, (end - played).total_seconds() * 1000)
+            if observed * 5 >= durations[track] * 4:
+                future[uid].add(track)
     return seen, {uid: future[uid] - seen[uid] for uid in users}
 
 
@@ -63,6 +67,8 @@ def summarize(per_user, methods, catalog_tracks, k):
             metrics = [row["methods"][method] for row in eligible]
             lists = [row["methods"][method]["tracks"] for row in members]
             distinct = len({track for tracks in lists for track in tracks})
+            latencies = [row["methods"][method]["latency_ms"] for row in members
+                         if "latency_ms" in row["methods"][method]]
             summary[group][method] = {
                 "users": len(members), "eligible_users": len(eligible),
                 "excluded_users": len(members) - len(eligible),
@@ -73,6 +79,7 @@ def summarize(per_user, methods, catalog_tracks, k):
                 "catalog_coverage": distinct / catalog_tracks if members and catalog_tracks else None,
                 "full_list_rate": mean(len(tracks) == k for tracks in lists) if lists else None,
                 "mean_returned": mean(len(tracks) for tracks in lists) if lists else None,
+                "mean_latency_ms": mean(latencies) if latencies else None,
             }
     return summary
 
@@ -92,37 +99,46 @@ def evaluate(conn, cutoff, end, k=10):
     events = conn.execute("""SELECT user_id,track_id,played_when,listened_ms
         FROM public.history WHERE user_id=ANY(%s) AND played_when < %s
         ORDER BY user_id,played_when,track_id,listened_ms""", (users, end)).fetchall()
+    features = conn.execute("SELECT * FROM public.song_features ORDER BY track_id").fetchall()
     seen, targets = listening_targets(users, durations, events, cutoff, end)
     queries = {name: (ROOT / "queries" / filename).read_text() for name, filename in QUERY_FILES.items()}
+    queries["audio"] = candidate_query("audio")
     per_user = []
     for uid in users:
         relevant = targets[uid]
         row = {"user_id": uid, "cold_start": not seen[uid],
                "relevant_tracks": sorted(relevant), "methods": {}}
         for method, query in queries.items():
+            started = perf_counter()
             tracks = [result[0] for result in conn.execute(query, {"user_id": uid, "cutoff": cutoff, "k": k})]
+            latency_ms = (perf_counter() - started) * 1000
             if seen[uid].intersection(tracks):
                 raise AssertionError(f"Previously heard track returned by {method}")
-            row["methods"][method] = {"tracks": tracks, **ranking_metrics(tracks, relevant, k)}
-        if row["cold_start"] and row["methods"]["genre_after"]["tracks"] != row["methods"]["popularity"]["tracks"]:
-            raise AssertionError("Cold-start fallback changed")
+            row["methods"][method] = {"tracks": tracks, "latency_ms": latency_ms,
+                                      **ranking_metrics(tracks, relevant, k)}
+        for method in ("genre_after", "audio"):
+            if row["cold_start"] and row["methods"][method]["tracks"] != row["methods"]["popularity"]["tracks"]:
+                raise AssertionError(f"Cold-start fallback changed for {method}")
         per_user.append(row)
     return {"cutoff": cutoff.isoformat(), "end_exclusive": end.isoformat(), "k": k,
             "catalog_tracks": len(catalog),
-            "input_sha256": fingerprint({"users": users, "catalog_history_sha256": fingerprint([catalog, events])}),
+            "tracks_with_audio_features": len(features),
+            "input_sha256": fingerprint({"users": users, "catalog_history_sha256": fingerprint([catalog, events, features])}),
             "query_sha256": {name: fingerprint(query) for name, query in queries.items()},
             "summary": summarize(per_user, queries, len(catalog), k), "per_user": per_user}
 
 
 def markdown_report(report):
     lines = ["# Recommendation quality", "",
-             "We compare popularity, the original duration-weighted genre query, and the current genre query. "
+             "We compare popularity, the original duration-weighted genre query, the current genre query, and audio similarity. "
              "The current query counts each full listen equally, weights partial listens by completion, and splits "
              "each listen across its genre labels. It averages genre weights for each candidate and fills remaining "
-             "spots with popular unheard songs. This comparison includes both changes. It does not isolate completion "
-             "weighting or repeat earlier model-selection experiments.", "",
+             "spots with popular unheard songs. It counts only listening time before the cutoff. "
+             "Audio similarity uses the listener's favorite genre and its three most consistent normalized audio features. "
+             "Songs closest to that profile rank first, with genre and popularity fallbacks. "
+             "This comparison does not isolate individual changes or repeat earlier model-selection experiments.", "",
              "July–August is the validation window. September–October is the test window. A relevant song was "
-             "unheard before the cutoff and played to at least 80% completion in the following window. "
+             "unheard before the cutoff and played to at least 80% completion before the following window ends. "
              "Precision divides hits by K, even for short lists. Recall and binary NDCG use the distinct relevant songs. "
              "Quality metrics are averaged equally across users with relevant songs. Other users are counted separately.", "",
              "Coverage and list length include all users. Coverage divides distinct recommended songs by the full "
@@ -149,11 +165,19 @@ def markdown_report(report):
                 returned = "N/A" if values["mean_returned"] is None else f"{values['mean_returned']:.2f}"
                 lines.append(f"| {group} | {method} | {values['users']} | {values['distinct_recommended_tracks']} | {coverage} | {full} | {returned} |")
         lines.append("")
+        lines += ["| Method | Mean query time (ms) |", "|---|---:|"]
+        for method, values in result["summary"]["all"].items():
+            latency = values.get("mean_latency_ms")
+            lines.append(f"| {method} | {'N/A' if latency is None else f'{latency:.2f}'} |")
+        lines.append("")
     lines += ["## Limits", "",
               "- This small synthetic sample has few exact-song hits. It does not establish statistical significance or real-user satisfaction.",
               "- We inspected the test period during development, so this rerun checks changes against known data.",
               "- The generator repeats randomly chosen favorites. Previously heard favorites are excluded from discovery targets.",
               "- Catalog popularity comes from one snapshot. Historical popularity scores are unavailable.",
+              "- Audio features use fixed scales. Loudness maps -60 to 5 dB onto 0 to 1, and tempo maps 0 to 300 BPM onto 0 to 1.",
+              "- Query times include client fetch time in one sequential run. They are descriptive, not a controlled latency benchmark.",
+              "- Evaluation uses synthetic listeners. Last.fm imports are not evidence of recommendation quality or exact listening duration.",
               "- Likes are excluded because initial likes use the whole generation period and could reveal future activity.",
               "- JSON results contain input/query fingerprints and each user's targets and rankings, without connection credentials.", ""]
     return "\n".join(lines)
@@ -170,7 +194,7 @@ def main():
         conn.read_only = True
         conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         conn.execute("SET LOCAL statement_timeout = '60s'")
-        report = {"model": "completion_weighted_genre_average_with_popularity_top_up", "server_version": conn.info.server_version}
+        report = {"model": "genre_v3_and_audio_v1", "server_version": conn.info.server_version}
         for phase, cutoff, end in [("validation", "2026-07-01", "2026-09-01"), ("test", "2026-09-01", "2026-11-01")]:
             report[phase] = evaluate(conn, datetime.fromisoformat(cutoff).replace(tzinfo=timezone.utc),
                                      datetime.fromisoformat(end).replace(tzinfo=timezone.utc), args.k)

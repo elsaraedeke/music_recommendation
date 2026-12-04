@@ -12,6 +12,8 @@ from queries.recommend import METHOD_VERSIONS
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data" / "cleaned_data"
+FEATURES = ("danceability", "energy", "loudness", "speechiness", "acousticness",
+            "instrumentalness", "liveness", "valence", "tempo")
 CATALOG = {
     "artists": ("artist_id", "artist_name"),
     "genres": ("genre_id", "genre_name"),
@@ -25,6 +27,7 @@ PRIMARY_KEYS = {
     "history": ("history_id",), "track_likes": ("user_id", "track_id"),
     "generation_batches": ("batch_id",), "recommendation_runs": ("run_id",),
     "recommendation_items": ("run_id", "track_id"),
+    "song_features": ("track_id",), "lastfm_accounts": ("lastfm_username",),
 }
 # Neon uses shorter varchar columns, so only the base type is checked here.
 REQUIRED_COLUMNS = {
@@ -33,14 +36,18 @@ REQUIRED_COLUMNS = {
     "albums": {"album_id": "character varying", "album_name": "text", "release_date": "character varying", "artist_id": "integer"},
     "songs": {"track_id": "character varying", "track_name": "character varying", "artist_id": "integer", "track_popularity": "integer", "album_id": "character varying", "genre_id": "integer", "subgenre": "text", "duration_ms": "integer"},
     "song_genres": {"track_id": "character varying", "genre_id": "integer"},
+    "song_features": {"track_id": "character varying", **dict.fromkeys(FEATURES, "double precision")},
+    "lastfm_accounts": {"lastfm_username": "text", "user_id": "integer"},
     "users": {"user_id": "integer", "username": "character varying"},
-    "history": {"user_id": "integer", "track_id": "character varying", "played_when": "timestamp with time zone", "history_id": "bigint", "listened_ms": "integer"},
+    "history": {"user_id": "integer", "track_id": "character varying", "played_when": "timestamp with time zone", "history_id": "bigint", "listened_ms": "integer", "source": "text"},
     "track_likes": {"user_id": "integer", "track_id": "character varying", "liked_when": "timestamp with time zone"},
     "generation_batches": {"batch_id": "text", "generated_at": "timestamp with time zone", "likes_count": "integer"},
     "recommendation_runs": {"run_id": "bigint", "user_id": "integer", "method": "text", "generated_at": "timestamp with time zone", "history_cutoff": "timestamp with time zone", "requested_k": "integer"},
     "recommendation_items": {"run_id": "bigint", "track_id": "character varying", "rank": "integer", "score": "numeric"},
 }
 FOREIGN_KEYS = {
+    ("song_features", ("track_id",), "songs", ("track_id",)),
+    ("lastfm_accounts", ("user_id",), "users", ("user_id",)),
     ("albums", ("artist_id",), "artists", ("artist_id",)),
     ("songs", ("artist_id",), "artists", ("artist_id",)),
     ("songs", ("album_id",), "albums", ("album_id",)),
@@ -65,8 +72,9 @@ def validate_schema(conn):
     for table, spec in REQUIRED_COLUMNS.items():
         for column, kind in spec.items():
             actual = found.get((table, column))
-            if actual is None or actual[0] != kind or actual[1] != "NO":
-                raise ValueError(f"Incompatible schema: {table}.{column} must be non-null {kind}. Use a fresh database or an explicit migration.")
+            nullable = "YES" if (table, column) == ("history", "listened_ms") else "NO"
+            if actual is None or actual[0] != kind or actual[1] != nullable:
+                raise ValueError(f"Incompatible schema: {table}.{column}. Follow 'Update an existing database' in README.md.")
     for table, column in [("history", "history_id"), ("recommendation_runs", "run_id")]:
         if found[table, column][2] != "YES":
             raise ValueError(f"Incompatible schema: {table}.{column} must be an identity column.")
@@ -87,10 +95,12 @@ def validate_schema(conn):
             raise ValueError(f"Incompatible schema: missing primary key on {table}{key}.")
     if ("recommendation_items", "u", ("run_id", "rank")) not in keys:
         raise ValueError("Incompatible schema: recommendation ranks must be unique per run.")
+    if ("lastfm_accounts", "u", ("user_id",)) not in keys:
+        raise ValueError("Incompatible schema: each Last.fm account must have its own user.")
     foreign = {(t, tuple(cols), p, tuple(parent_cols)) for t, kind, cols, p, parent_cols, valid in constraints if kind == "f" and valid}
     if not FOREIGN_KEYS <= foreign:
         raise ValueError(f"Incompatible schema: missing foreign keys: {sorted(FOREIGN_KEYS - foreign)}")
-    for table, minimum in {"albums": 1, "songs": 2, "history": 1, "generation_batches": 1,
+    for table, minimum in {"albums": 1, "songs": 2, "history": 3, "song_features": 9, "lastfm_accounts": 1, "generation_batches": 1,
                            "recommendation_runs": 2, "recommendation_items": 2}.items():
         if sum(t == table and kind == "c" and valid for t, kind, _, _, _, valid in constraints) < minimum:
             raise ValueError(f"Incompatible schema: missing validated CHECK constraints on {table}.")
@@ -107,18 +117,65 @@ def validate_schema(conn):
     # NOT VALID checks still apply to new rows. NULL passes a PostgreSQL CHECK.
     checks = sql.SQL(" AND ").join(
         sql.SQL("({}) IS NOT FALSE").format(sql.SQL(expression)) for expression, _, _ in method_checks)
-    methods = [*METHOD_VERSIONS.values(), "genre_v1", "__unsupported__"]
+    methods = [*METHOD_VERSIONS.values(), "genre_v1", "genre_v2", "__unsupported__"]
     accepted = conn.execute(sql.SQL("SELECT method, {} FROM unnest({}::text[]) AS candidates(method)").format(
         checks, sql.Literal(methods))).fetchall()
     if any(allowed != (method != "__unsupported__") for method, allowed in accepted):
         raise ValueError(upgrade_message)
 
 
-def initialize_schema(conn):
+def initialize_schema(conn, *, upgrade=False):
     """Apply and validate the schema in one transaction."""
     with conn.transaction():
+        if upgrade:
+            if conn.execute("SELECT to_regclass('public.history')").fetchone()[0]:
+                conn.execute("""ALTER TABLE public.history
+                    ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'local';
+                    ALTER TABLE public.history ALTER COLUMN listened_ms DROP NOT NULL;
+                    ALTER TABLE public.history DROP CONSTRAINT IF EXISTS history_source_check;
+                    ALTER TABLE public.history ADD CONSTRAINT history_source_check
+                        CHECK (source IN ('local', 'lastfm'));
+                    ALTER TABLE public.history DROP CONSTRAINT IF EXISTS history_duration_known;
+                    ALTER TABLE public.history ADD CONSTRAINT history_duration_known
+                        CHECK (source = 'lastfm' OR listened_ms IS NOT NULL);""", prepare=False)
+            if conn.execute("SELECT to_regclass('public.recommendation_runs')").fetchone()[0]:
+                conn.execute("""ALTER TABLE public.recommendation_runs
+                    DROP CONSTRAINT IF EXISTS recommendation_runs_method_check;
+                    ALTER TABLE public.recommendation_runs ADD CONSTRAINT recommendation_runs_method_check
+                        CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2', 'genre_v3', 'audio_v1'));""", prepare=False)
+        elif conn.execute("SELECT to_regclass('public.history')").fetchone()[0]:
+            if not conn.execute("""SELECT 1 FROM information_schema.columns
+                WHERE table_schema='public' AND table_name='history' AND column_name='source'""").fetchone():
+                raise ValueError("Database update required. Follow 'Update an existing database' in README.md.")
         conn.execute((BASE_DIR / "database" / "schema.sql").read_text(), prepare=False)
         validate_schema(conn)
+
+
+def import_features(conn, data_dir):
+    """Use the same first source row per song as the catalog normalizer."""
+    with (Path(data_dir) / "spotify_cleaned.csv").open(newline="", encoding="utf-8") as stream:
+        reader = csv.DictReader(stream)
+        if not {"track_id", *FEATURES} <= set(reader.fieldnames or []):
+            raise ValueError("spotify_cleaned.csv is missing audio features. Rerun data cleaning.")
+        seen, records = set(), []
+        for row in reader:
+            if row["track_id"] not in seen:
+                records.append((row["track_id"], *(float(row[column]) for column in FEATURES)))
+                seen.add(row["track_id"])
+    if not records:
+        raise ValueError("No audio features found in spotify_cleaned.csv.")
+    stage = sql.Identifier(f"audio_{uuid4().hex}")
+    conn.execute(sql.SQL("CREATE TEMP TABLE {} (LIKE public.song_features INCLUDING ALL) ON COMMIT DROP").format(stage))
+    with conn.cursor() as cur:
+        with cur.copy(sql.SQL("COPY {} FROM STDIN").format(stage)) as copy:
+            for row in records:
+                copy.write_row(row)
+    differences = sql.SQL(" OR ").join(sql.SQL("t.{} IS DISTINCT FROM s.{}").format(
+        sql.Identifier(column), sql.Identifier(column)) for column in FEATURES)
+    if conn.execute(sql.SQL("""SELECT EXISTS (SELECT 1 FROM public.song_features t
+        JOIN {} s USING(track_id) WHERE {})""").format(stage, differences)).fetchone()[0]:
+        raise ValueError("Conflicting audio features. No imported rows were committed.")
+    return conn.execute(sql.SQL("INSERT INTO public.song_features SELECT * FROM {} ON CONFLICT DO NOTHING").format(stage)).rowcount
 
 
 def import_catalog(conn, data_dir=DATA_DIR):
@@ -131,7 +188,7 @@ def import_catalog(conn, data_dir=DATA_DIR):
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(341, 101)")
         conn.execute(sql.SQL("LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE").format(
-            sql.SQL(", ").join(sql.Identifier("public", table) for table in CATALOG)))
+            sql.SQL(", ").join(sql.Identifier("public", table) for table in [*CATALOG, "song_features"])))
         staged = {}
         for table, columns in CATALOG.items():
             source = data_dir / f"{table}.csv"
@@ -174,6 +231,7 @@ def import_catalog(conn, data_dir=DATA_DIR):
                 sql.Identifier("public", table), column_sql, column_sql, sql.Identifier(staged[table]),
                 sql.SQL(", ").join(map(sql.Identifier, PRIMARY_KEYS[table]))))
             added[table] = result.rowcount
+        added["song_features"] = import_features(conn, data_dir)
     return added
 
 
@@ -182,12 +240,16 @@ def main():
     parser.add_argument("--database-url", help="Database URL (default: DATABASE_URL/.env).")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--skip-seed", action="store_true", help="Load the catalog without demo users, plays, or likes.")
+    parser.add_argument("--upgrade", action="store_true", help="Update existing tables for audio recommendations and Last.fm.")
+    parser.add_argument("--role", help="Use this database role for setup, such as project_developers.")
     args = parser.parse_args()
     from seed_data import seed
     connection = psycopg.connect(args.database_url, connect_timeout=15) if args.database_url else get_connection()
     with connection as conn:
         with conn.transaction():
-            initialize_schema(conn)
+            if args.role:
+                conn.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(args.role)))
+            initialize_schema(conn, upgrade=args.upgrade)
             counts = import_catalog(conn, args.data_dir)
             seed_counts = seed(conn) if not args.skip_seed else {}
     for table, count in counts.items():

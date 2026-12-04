@@ -9,11 +9,13 @@ import psycopg
 import streamlit as st
 
 from db import get_connection
+from lastfm import LastfmError, fetch_recent_tracks, import_history
 from queries.recommend import METHOD_VERSIONS, save_recommendations
 
-METHODS = {"genre": "Genre preferences", "popularity": "Popularity"}
+METHODS = {"audio": "Audio similarity", "genre": "Genre preferences", "popularity": "Popularity"}
 SAVED_METHODS = {version: METHODS[method] for method, version in METHOD_VERSIONS.items()}
 SAVED_METHODS["genre_v1"] = "Genre preferences (earlier version)"
+SAVED_METHODS["genre_v2"] = "Genre preferences (earlier version)"
 LISTENS = """WITH listens AS (
     SELECT * FROM public.history WHERE user_id = %(user_id)s
     AND played_when >= %(start)s AND played_when < %(end)s
@@ -59,19 +61,22 @@ def listening_data(user_id, start, end, section="Overview"):
                    COUNT(DISTINCT h.track_id), COUNT(DISTINCT s.artist_id)
             FROM listens h JOIN public.songs s ON s.track_id = h.track_id""", params).fetchone()
         daily = frame("""
-            SELECT (played_when AT TIME ZONE 'UTC')::date, SUM(listened_ms) / 60000.0, COUNT(*)
-            FROM listens GROUP BY 1 ORDER BY 1""", ["Date", "Minutes", "Events"])
+            SELECT (played_when AT TIME ZONE 'UTC')::date, COALESCE(SUM(listened_ms), 0) / 60000.0,
+                   COUNT(*), COUNT(*) FILTER (WHERE listened_ms IS NULL)
+            FROM listens GROUP BY 1 ORDER BY 1""", ["Date", "Minutes", "Events", "Unknown"])
         genres = frame(""", genre_counts AS (
                 SELECT track_id, COUNT(*) AS n FROM public.song_genres GROUP BY track_id
             )
             SELECT COALESCE(g.genre_name, 'Uncategorized'),
-                   SUM(h.listened_ms::numeric / COALESCE(gc.n, 1)) / 60000.0 AS minutes
+                   COALESCE(SUM(h.listened_ms::numeric / COALESCE(gc.n, 1)), 0) / 60000.0 AS minutes,
+                   SUM(1.0 / COALESCE(gc.n, 1)) AS plays
             FROM listens h LEFT JOIN public.song_genres sg ON sg.track_id = h.track_id
             LEFT JOIN genre_counts gc ON gc.track_id = h.track_id
             LEFT JOIN public.genres g ON g.genre_id = sg.genre_id
-            GROUP BY 1 ORDER BY minutes DESC, 1""", ["Genre", "Minutes"])
+            GROUP BY 1 ORDER BY plays DESC, 1""", ["Genre", "Minutes", "Plays"])
     for data in (daily, genres):
         data["Minutes"] = data["Minutes"].astype(float)
+    genres["Plays"] = genres["Plays"].astype(float)
     daily["Date"] = pd.to_datetime(daily["Date"])
     days = pd.date_range(start.date(), (end - timedelta(days=1)).date(), name="Date")
     daily = daily.set_index("Date").reindex(days, fill_value=0)
@@ -187,10 +192,12 @@ def track_list(data, user_id, liked_ids, section, scope=None):
             if "Plays" in row:
                 plays = int(row["Plays"])
                 details.append(f"{plays} {'play' if plays == 1 else 'plays'}")
-            if "Minutes" in row:
+            if "Minutes" in row and pd.notna(row["Minutes"]):
                 minutes, seconds = divmod(round(row["Minutes"] * 60), 60)
                 details.append(f"{minutes}m {seconds:02}s")
-            if "Completion (%)" in row:
+            elif "Minutes" in row:
+                details.append("Listening time unavailable")
+            if "Completion (%)" in row and pd.notna(row["Completion (%)"]):
                 details.append(f"{row['Completion (%)']:.0f}% completed")
             if "Played at (UTC)" in row:
                 details.append(f"{row['Played at (UTC)']:%b %d, %Y · %H:%M} UTC")
@@ -228,7 +235,9 @@ def activity_calendar(daily):
             continue
         events, minutes = int(daily.loc[day, "Events"]), float(daily.loc[day, "Minutes"])
         level = 0 if events == 0 else 1 if events == 1 else 2 if events <= 3 else 3 if events <= 6 else 4
-        description = escape(f"{day:%B %d, %Y} · {events} plays · {minutes:.1f} minutes (UTC)", quote=True)
+        unknown = int(daily.loc[day, "Unknown"]) if "Unknown" in daily else 0
+        duration = "listening time unavailable" if unknown == events and events else f"{minutes:.1f} {'known ' if unknown else ''}minutes"
+        description = escape(f"{day:%B %d, %Y} · {events} plays · {duration} (UTC)", quote=True)
         pieces.append(f'<span class="activity-day activity-level-{level}" style="{position}" '
                       f'title="{description}"></span>')
     legend = "".join(f'<span class="activity-legend-item"><span class="activity-swatch activity-level-{level}" '
@@ -268,7 +277,7 @@ def ranking_chart(data, label, metric, title):
         x=alt.X(f"{metric}:Q", title=metric, axis=alt.Axis(tickCount=6)),
         y=alt.Y(f"{label}:N", sort="-x", title=None,
                 axis=alt.Axis(labelLimit=500, labelOverlap=False, labelFontSize=13, labelPadding=10)),
-        tooltip=[label, alt.Tooltip(f"{metric}:Q", format=".2f" if metric == "Minutes" else ",d")],
+        tooltip=[label, alt.Tooltip(f"{metric}:Q", format=".2f" if metric in {"Minutes", "Genre plays"} else ",d")],
     ).properties(title=title, height=alt.Step(38))
 
 
@@ -280,8 +289,9 @@ def recommendations(user_id, cutoff, liked_ids):
         with st.expander("Options"):
             method = st.selectbox("Recommend by", list(METHODS), format_func=METHODS.get)
             k = st.number_input("Number of songs", min_value=1, max_value=50, value=10)
-            st.caption("Genre picks use how much of each song you hear. Popularity uses catalog scores. "
-                       "Popular songs fill gaps. New listeners get popular picks. Likes don't affect rankings.")
+            st.caption("Audio similarity finds songs with a similar sound in your favorite genre. "
+                       "Genre preferences use listening patterns. Last.fm plays count once because their duration is unknown. "
+                       "Genre and popular picks fill gaps. Likes don't affect rankings.")
     if generate:
         try:
             with st.spinner("Finding songs…"):
@@ -357,12 +367,44 @@ def listeners():
 def listener_name(name):
     if name.startswith("synthetic_v1_"):
         return "Demo listener " + name.removeprefix("synthetic_v1_")
+    if name.startswith("Last.fm:"):
+        return name
     return name.replace("_", " ")
 
 
 def refresh_data():
     listeners.clear()
     listening_data.clear()
+
+
+def lastfm_import():
+    with st.expander("Import Last.fm"):
+        st.caption("Import up to 1,000 recent public plays into a separate listener profile. "
+                   "Only songs that match this catalog are saved. This is a shared demo, not a private account.")
+        with st.form("lastfm_import"):
+            username = st.text_input("Last.fm username", max_chars=100)
+            submitted = st.form_submit_button("Import history")
+        if submitted:
+            try:
+                with st.spinner("Importing your listening history…"):
+                    name, scrobbles = fetch_recent_tracks(username)
+                    with get_connection() as conn:
+                        result = import_history(conn, name, scrobbles)
+                refresh_data()
+                st.session_state["listener"] = result["user_id"]
+                for prefix in ("from_", "through_", "period_"):
+                    st.session_state.pop(f"{prefix}{result['user_id']}", None)
+                st.success(f"Saved {result['added']} plays. {result['already_imported']} were already imported.")
+                skipped = result["unmatched"] + result["ambiguous"]
+                if skipped:
+                    st.info(f"Skipped {skipped} plays without a unique catalog match "
+                            f"({result['unmatched']} unmatched, {result['ambiguous']} ambiguous).")
+                st.caption("Last.fm does not supply listening duration, so these plays have no minutes or completion percentage.")
+            except LastfmError as error:
+                st.error(str(error))
+            except (psycopg.Error, ValueError, OSError):
+                logger.exception("Could not import Last.fm history")
+                st.error("Couldn't import this history. Check the database setup and try again.")
 
 
 def go_to(page):
@@ -406,7 +448,8 @@ def main():
         }
         </style>""")
     st.title("Your music")
-    st.caption("Listening stats, recommendations, and favorites. · Demo with synthetic listeners")
+    st.caption("Listening stats, recommendations, and favorites. Choose a demo listener or import your Last.fm history.")
+    lastfm_import()
     try:
         rows = listeners()
     except (psycopg.Error, ValueError, OSError):
@@ -415,7 +458,7 @@ def main():
         st.button("Retry connection", on_click=refresh_data)
         return
     if not rows:
-        st.info("No listeners yet. Follow the README to load the demo data.")
+        st.info("No listeners yet. Import Last.fm history above or follow the README to load demo data.")
         return
     users = {row[0]: row[1:] for row in rows}
     default = next((row[0] for row in rows if row[2]), rows[0][0])
@@ -453,9 +496,13 @@ def main():
             end = datetime.combine(end_date + timedelta(days=1), time.min, timezone.utc)
             with st.spinner("Loading listening stats…"):
                 totals, daily, genres = listening_data(user_id, start, end)
+            unknown = int(daily["Unknown"].sum())
+            minutes = "Unavailable" if unknown and unknown == totals[1] else f"{totals[0]:,.0f}"
             for column, label, value in zip(st.columns(3),
-                ["Minutes", "Plays", "Songs"], [f"{totals[0]:,.0f}", totals[1], totals[2]]):
+                ["Known minutes" if unknown else "Minutes", "Plays", "Songs"], [minutes, totals[1], totals[2]]):
                 column.metric(label, value)
+            if unknown:
+                st.caption(f"Listening duration is unavailable for {unknown:,} Last.fm plays. They still count in your activity and recommendations.")
             if not totals[1]:
                 st.info("No plays in this date range. Try another range or discover new songs.")
                 st.button("Discover songs", type="primary", on_click=go_to, args=("Discover",))
@@ -477,7 +524,8 @@ def main():
                                     min_value=lower, max_value=upper, key=day_key)
                 if day:
                     values = calendar.loc[pd.Timestamp(day)]
-                    st.write(f"**{day:%B %d, %Y} (UTC): {int(values['Events'])} plays · {values['Minutes']:.1f} minutes.**")
+                    duration = "listening time unavailable" if values['Unknown'] == values['Events'] and values['Events'] else f"{values['Minutes']:.1f} {'known ' if values['Unknown'] else ''}minutes"
+                    st.write(f"**{day:%B %d, %Y} (UTC): {int(values['Events'])} plays · {duration}.**")
 
             if totals[1]:
                 songs, artists = listening_data(user_id, start, end, "Top Music")
@@ -486,24 +534,30 @@ def main():
                 st.subheader("Your top 5")
                 track_list(songs.head(5).drop(columns="Minutes"), user_id, liked_ids, "top", (start_date, end_date))
                 with st.expander("More stats"):
-                    st.caption("Plays include partial listens. Listening time is shared across each song's playlist genres.")
+                    st.caption("Plays include partial listens. Songs with multiple playlist genres share their contribution equally.")
                     trend = daily.resample("MS").sum().reset_index()
+                    metric = "Events" if unknown else "Minutes"
                     chart = alt.Chart(trend.assign(Month=trend["Date"].dt.strftime("%b %Y"))).mark_line(color=ACCENT, strokeWidth=3, point=True).encode(
                         x=alt.X("Month:O", title=None, sort=None, axis=alt.Axis(labelAngle=0, labelOverlap=True)),
-                        y=alt.Y("Minutes:Q", title="Minutes"),
-                        tooltip=["Month:O", alt.Tooltip("Minutes:Q", format=".1f")],
+                        y=alt.Y(f"{metric}:Q", title="Plays" if unknown else "Minutes"),
+                        tooltip=["Month:O", alt.Tooltip(f"{metric}:Q", title="Plays" if unknown else "Minutes", format=".1f")],
                     ).properties(title="Monthly listening", height=200)
                     st.altair_chart(chart)
                     top_artists = artists.head(10)
                     names = top_artists["Artist"]
                     labels = names.where(~names.duplicated(keep=False), names + " [" + top_artists["Artist ID"].astype(str) + "]")
                     st.altair_chart(ranking_chart(top_artists.assign(Label=labels), "Label", "Plays", f"Top {len(top_artists)} artists"))
-                    st.altair_chart(ranking_chart(genres, "Genre", "Minutes", "Your genres"))
+                    genre_metric = "Genre plays" if unknown else "Minutes"
+                    st.altair_chart(ranking_chart(genres.rename(columns={"Plays": "Genre plays"}), "Genre", genre_metric, "Your genres"))
                     with st.expander("Chart data"):
+                        trend_columns = ["Date", "Events"] if unknown else ["Date", "Minutes", "Events"]
                         st.table(trend.assign(Date=trend["Date"].dt.strftime("%b %Y"),
-                                              Minutes=trend["Minutes"].round(1)).set_index("Date"))
+                                              Minutes=trend["Minutes"].round(1))[trend_columns]
+                                 .rename(columns={"Events": "Plays"}).set_index("Date"))
                         st.table(artists[["Artist", "Plays"]].set_index("Artist"))
-                        st.table(genres.assign(Minutes=genres["Minutes"].round(1)).set_index("Genre"))
+                        genre_columns = ["Genre", "Plays"] if unknown else ["Genre", "Minutes"]
+                        st.table(genres.assign(Minutes=genres["Minutes"].round(1))[genre_columns]
+                                 .rename(columns={"Plays": "Genre plays"}).set_index("Genre"))
                 with st.expander("Listening history"):
                     history = listening_data(user_id, start, end, "History")
                     search = st.text_input("Search history", placeholder="Song or artist", key=f"history_search_{user_id}")

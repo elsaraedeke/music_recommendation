@@ -1,54 +1,68 @@
-topGenre = '''
-SELECT g.genre_id, COUNT(*) AS times_played,
-       SUM(h.listened_ms) / 60000.0 AS total_min
-FROM public.genres g
-JOIN public.songs s ON g.genre_id = s.genre_id
-JOIN public.history h ON s.track_id = h.track_id
-GROUP BY g.genre_id
-ORDER BY times_played DESC, total_min DESC, g.genre_id
-LIMIT 1;'''
-#finds the rec from the users tops genre with %s
-RecSearch = '''
-%s
-SELECT s.danceability, s.energy, s.key, s.loudness, s.mode, s.speechiness, s.acousticness, s.instrumentalness, s.liveness, s.valence, s.tempo
-FROM public.songs s
-JOIN public.history h on s.track_id = h.track_id
-ORDER BY  
-'''
+"""Siri's genre and audio-feature recommendation query."""
 
-stDev =
-'''
-SELECT col_name, standard_dev
-FROM ( SELECT "danceability" AS col_name, STDDEV(danceability) AS standard_dev FROM songs
-UNION ALL
-SELECT "energy" AS col_name, STDDEV(energy) AS standard_dev FROM songs
-UNION ALL
-SELECT "key" AS col_name, STDDEV(key) AS standard_dev FROM songs
-UNION ALL
-SELECT "loudness" AS col_name, STDDEV(loudness) AS standard_dev FROM songs
-UNION ALL
-SELECT "mode" AS col_name, STDDEV(mode) AS standard_dev FROM songs
-UNION ALL
-SELECT "speechiness" AS col_name, STDDEV(speechiness) AS standard_dev FROM songs
-UNION ALL
-SELECT "acousticness" AS col_name, STDDEV(acousticness) AS standard_dev FROM songs
-UNION ALL
-SELECT "instrumentalness" AS col_name, STDDEV(instrumentalness) AS standard_dev FROM songs
-UNION ALL
-SELECT "liveness" AS col_name, STDDEV(liveness) AS standard_dev FROM songs
-UNION ALL
-SELECT "valence" AS col_name, STDDEV(valence) AS standard_dev FROM songs
-UNION ALL
-SELECT "tempo" AS col_name, STDDEV(tempo) AS standard_dev FROM songs
-UNION ALL)
-WHERE standard_dev IS NOT NULL
-ORDER BY standard_dev ASC
-LIMIT 3;
-'''
-
-#1. Identify top genre/ask user which genre they want recs from
-#2. Find the averages of all the Double traits (and lowest 3 st dev)belonging to songs in the users 
-# listening history of that genre
-    #try to amend this to account for outliers in a future version
-#3. Find the top sub genre belonging to songs from the top genre in users LH —> use to prioritize the same genre+subgen pairing
-    #maybe recommend songs from their top 3 genres
+AUDIO_QUERY = """
+WITH listens AS (
+    SELECT h.track_id,
+           CASE WHEN h.listened_ms IS NULL THEN 1::numeric
+                ELSE LEAST(h.listened_ms::numeric,
+                     EXTRACT(EPOCH FROM (%(cutoff)s::timestamptz - h.played_when)) * 1000)
+                     / s.duration_ms END AS weight
+    FROM public.history h JOIN public.songs s USING (track_id)
+    WHERE h.user_id = %(user_id)s AND h.played_when < %(cutoff)s::timestamptz
+      AND (h.listened_ms > 0 OR h.listened_ms IS NULL)
+), genre_counts AS (
+    SELECT track_id, COUNT(*) AS n FROM public.song_genres GROUP BY track_id
+), preferences AS (
+    SELECT sg.genre_id, SUM(l.weight / gc.n) AS weight
+    FROM listens l JOIN public.song_genres sg USING (track_id)
+    JOIN genre_counts gc USING (track_id)
+    GROUP BY sg.genre_id
+), weights AS (
+    SELECT genre_id, weight / SUM(weight) OVER () AS weight FROM preferences
+), favorite AS (
+    SELECT genre_id FROM weights ORDER BY weight DESC, genre_id LIMIT 1
+), features AS (
+    SELECT track_id, ARRAY[danceability, energy, (loudness + 60) / 65,
+           speechiness, acousticness, instrumentalness, liveness, valence, tempo / 300] AS vector
+    FROM public.song_features
+), profile AS (
+    SELECT value.position, SUM(value.x * l.weight / gc.n) / SUM(l.weight / gc.n) AS mean,
+           GREATEST(0, SUM(value.x * value.x * l.weight / gc.n) / SUM(l.weight / gc.n)
+             - POWER(SUM(value.x * l.weight / gc.n) / SUM(l.weight / gc.n), 2)) AS variance
+    FROM listens l JOIN features f USING (track_id)
+    JOIN public.song_genres sg USING (track_id)
+    JOIN favorite USING (genre_id)
+    JOIN genre_counts gc USING (track_id)
+    CROSS JOIN LATERAL unnest(f.vector) WITH ORDINALITY AS value(x, position)
+    GROUP BY value.position
+    ORDER BY variance, value.position
+    LIMIT 3
+), candidates AS (
+    SELECT s.track_id, s.track_name, s.artist_id, s.track_popularity,
+           BOOL_OR(sg.genre_id = (SELECT genre_id FROM favorite)) AS favorite_genre,
+           CASE WHEN EXISTS (SELECT 1 FROM weights)
+                THEN AVG(COALESCE(w.weight, 0))
+                ELSE s.track_popularity::numeric END AS genre_score
+    FROM public.songs s
+    LEFT JOIN public.song_genres sg USING (track_id)
+    LEFT JOIN weights w ON w.genre_id = sg.genre_id
+    WHERE EXISTS (SELECT 1 FROM public.users WHERE user_id = %(user_id)s)
+      AND NOT EXISTS (
+          SELECT 1 FROM public.history h
+          WHERE h.user_id = %(user_id)s AND h.track_id = s.track_id
+            AND h.played_when < %(cutoff)s::timestamptz
+      )
+    GROUP BY s.track_id
+), scored AS (
+    SELECT c.*, CASE WHEN c.favorite_genre AND f.track_id IS NOT NULL
+                                AND EXISTS (SELECT 1 FROM profile)
+                    THEN ROUND((3 - (SELECT AVG(ABS(f.vector[p.position::int] - p.mean))
+                                           FROM profile p))::numeric, 8)
+                    ELSE c.genre_score END AS score
+    FROM candidates c LEFT JOIN features f USING (track_id)
+)
+SELECT s.track_id, s.track_name, a.artist_name, s.score
+FROM scored s JOIN public.artists a USING (artist_id)
+ORDER BY s.score DESC, s.track_popularity DESC, s.track_id
+LIMIT %(k)s;
+"""

@@ -4,7 +4,16 @@ from datetime import datetime
 from pathlib import Path
 
 
-METHOD_VERSIONS = {"genre": "genre_v2", "popularity": "popularity_v1"}
+METHOD_VERSIONS = {"genre": "genre_v3", "popularity": "popularity_v1", "audio": "audio_v1"}
+
+
+def candidate_query(method):
+    if method not in METHOD_VERSIONS:
+        raise ValueError("Unknown recommendation method")
+    if method == "audio":
+        from detailed_recommendation import AUDIO_QUERY
+        return AUDIO_QUERY
+    return Path(__file__).with_name(f"{method}_candidates.sql").read_text()
 
 
 def save_recommendations(conn, user_id, method, cutoff, k):
@@ -19,7 +28,7 @@ def save_recommendations(conn, user_id, method, cutoff, k):
         raise ValueError("Number of songs must be an integer from 1 to 50")
     if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
         raise ValueError("Recommendation cutoff must include a timezone")
-    query = Path(__file__).with_name(f"{method}_candidates.sql").read_text()
+    query = candidate_query(method)
     with conn.transaction():
         rows = conn.execute(query, {"user_id": user_id, "cutoff": cutoff, "k": k}).fetchall()
         run_id = conn.execute("""INSERT INTO public.recommendation_runs

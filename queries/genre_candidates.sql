@@ -1,15 +1,18 @@
 WITH genre_counts AS (
     SELECT track_id, COUNT(*) AS n FROM public.song_genres GROUP BY track_id
 ), preferences AS (
-    -- Count full listens equally and split each listen across its genre labels.
+    -- Scrobbles count as observed plays. Other listens use completion before the cutoff.
     SELECT sg.genre_id,
-           SUM(h.listened_ms::numeric / heard.duration_ms / gc.n) AS listening_time
+           SUM(CASE WHEN h.listened_ms IS NULL THEN 1::numeric / gc.n
+                    ELSE LEAST(h.listened_ms::numeric,
+                         EXTRACT(EPOCH FROM (%(cutoff)s::timestamptz - h.played_when)) * 1000)
+                         / heard.duration_ms / gc.n END) AS listening_time
     FROM public.history h
     JOIN public.songs heard ON heard.track_id = h.track_id
     JOIN public.song_genres sg ON sg.track_id = h.track_id
     JOIN genre_counts gc ON gc.track_id = h.track_id
     WHERE h.user_id = %(user_id)s AND h.played_when < %(cutoff)s::timestamptz
-      AND h.listened_ms > 0
+      AND (h.listened_ms > 0 OR h.listened_ms IS NULL)
     GROUP BY sg.genre_id
 ), weights AS (
     SELECT genre_id, listening_time / SUM(listening_time) OVER () AS weight

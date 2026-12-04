@@ -79,7 +79,16 @@ class EvaluationTests(unittest.TestCase):
         durations = {track: 1000 for _, track, _, _ in events}
         seen, targets = listening_targets([1, 2], durations, events, cutoff, end)
         self.assertEqual(seen, {1: {"heard"}, 2: set()})
-        self.assertEqual(targets, {1: {"boundary", "late", "offset"}, 2: set()})
+        self.assertEqual(targets, {1: {"boundary", "offset"}, 2: set()})
+
+    def test_unknown_scrobble_duration_is_not_a_completion_target(self):
+        cutoff = datetime(2026, 7, 1, tzinfo=timezone.utc)
+        end = datetime(2026, 9, 1, tzinfo=timezone.utc)
+        events = [(1, "prior", cutoff - timedelta(days=1), None),
+                  (1, "future", cutoff, None)]
+        seen, targets = listening_targets([1], {"prior": 1000, "future": 1000}, events, cutoff, end)
+        self.assertEqual(seen, {1: {"prior"}})
+        self.assertEqual(targets, {1: set()})
 
 
 if __name__ == "__main__":

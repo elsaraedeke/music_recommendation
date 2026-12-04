@@ -1,6 +1,6 @@
 # Music Recommendations and Listening History
 
-A Streamlit app for listening statistics, recommendations, and likes, using PostgreSQL and synthetic listeners.
+A Streamlit app for listening statistics, recommendations, and likes, using PostgreSQL, demo listeners, and public Last.fm history.
 
 ## Install
 
@@ -14,7 +14,8 @@ cp -n .env.example .env
 ```
 
 Set `DATABASE_URL` in `.env` to your Neon connection URL. Keep credentials out of Git.
-If you use the shared database, skip the next section.
+If you use uv, `uv sync --locked` installs the same app dependencies.
+For an existing database, follow **Update an existing database** instead of building a new one.
 
 ## Build a local database
 
@@ -57,6 +58,27 @@ Use **Refresh** to reload data immediately. Cached statistics expire after 60 se
 Dates use UTC and include both selected days. Plays include partial listens.
 Genres come from playlist labels. Likes do not affect recommendations.
 
+**Audio similarity** uses your favorite genre and three consistent audio traits from your history.
+**Genre preferences** uses listening patterns. **Popularity** uses catalog scores.
+New listeners get popular picks. Songs heard before the list's cutoff are excluded.
+
+## Import Last.fm history
+
+Create a [Last.fm API key](https://www.last.fm/api/account/create) and add it to `.env`:
+
+```text
+LASTFM_API_KEY="your_key"
+```
+
+The key owner needs an active Last.fm Pro subscription to read history under the
+[current API policy](https://support.last.fm/t/api-keys-will-require-pro-from-1st-december/121030).
+Restart the app, open **Import Last.fm**, and enter a public username.
+
+Each import checks up to 1,000 recent scrobbles and saves unambiguous artist and song matches in our catalog.
+Repeating an import adds no duplicates. Unmatched songs are reported and skipped.
+Last.fm does not provide listening duration. Imported plays count toward recommendations and play totals,
+but not listening minutes or completion percentages. Imported profiles are shared demo listeners, not private accounts.
+
 ## Run tests
 
 Use an empty local database whose name ends in `_test`:
@@ -90,19 +112,12 @@ Candidate indexes are rolled back. Results are saved in
 
 ## Update an existing database
 
-If setup rejects the original recommendation method constraint, run this in pgAdmin as the table owner.
-On shared Neon, run `SET ROLE project_developers;` first and `RESET ROLE;` afterward.
+Run once as the table owner to add audio features, Last.fm imports, and the new recommendation methods:
 
-```sql
-BEGIN;
-ALTER TABLE public.recommendation_runs
-    DROP CONSTRAINT IF EXISTS recommendation_runs_method_check;
-ALTER TABLE public.recommendation_runs
-    ADD CONSTRAINT recommendation_runs_method_check
-    CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2'));
-COMMIT;
+```bash
+python setup_database.py --upgrade --skip-seed
 ```
 
-This keeps saved lists and allows the current genre method. It can be run again safely.
-Renamed or additional method constraints must also allow these versions.
-Pulling Git changes does not update database tables.
+On shared Neon, add `--role project_developers` if your teammate role is a member of that group.
+The update loads audio features from `data/cleaned_data/spotify_cleaned.csv` and keeps existing history, likes, and saved lists.
+It can be run again safely. Pulling Git changes does not update database tables.
