@@ -124,6 +124,9 @@ class AnalyticsTests(unittest.TestCase):
 
     def test_standalone_examples_preserve_fractional_minutes_and_play_attribution(self):
         query_file = Path(__file__).resolve().parents[1] / "queries" / "return_data.sql"
+        for name, value in (("music.user_id", "1"), ("music.start", START.isoformat()),
+                            ("music.end", END.isoformat()), ("music.track_id", "multi")):
+            self.conn.execute("SELECT set_config(%s, %s, true)", (name, value))
         results = []
         with self.conn.cursor() as cur:
             cur.execute(query_file.read_text(), prepare=False)
@@ -132,10 +135,17 @@ class AnalyticsTests(unittest.TestCase):
                 results.append([dict(zip(columns, row)) for row in cur.fetchall()])
                 if not cur.nextset():
                     break
-        self.assertEqual(len(results), 6)
-        self.assertEqual(float(results[0][0]["total_min"]), 13.5)
-        self.assertAlmostEqual(sum(float(row["attributed_plays"]) for row in results[-1]), 9.0)
-        self.assertAlmostEqual(sum(float(row["pct_of_plays"]) for row in results[-1]), 100.0, delta=0.02)
+        self.assertEqual(len(results), 7)
+        self.assertEqual(float(results[0][0]["total_min"]), 6.5)
+        self.assertEqual(results[0][0]["plays"], 6)
+        self.assertEqual(results[1][0]["times_played"], 3)
+        self.assertEqual(results[2][0]["track_id"], "multi")
+        self.assertEqual(results[3][0]["artist_name"], "Alpha")
+        self.assertAlmostEqual(sum(float(row["attributed_plays"]) for row in results[5]), 6.0)
+        self.assertAlmostEqual(sum(float(row["total_min"]) for row in results[5]), 6.5)
+        self.assertAlmostEqual(sum(float(row["pct_of_plays"]) for row in results[5]), 100.0, delta=0.02)
+        self.assertEqual([row["track_id"] for row in results[6]],
+                         ["multi", "untagged", "single", "multi", "single", "multi"])
 
     def test_saved_list_display_stays_consistent_after_history_and_genre_edits(self):
         from queries.recommend import save_recommendations

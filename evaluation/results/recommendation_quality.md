@@ -44,10 +44,10 @@ Catalog denominator: 28,352 songs. Quality excludes users without relevant targe
 
 | Method | Mean query time (ms) |
 |---|---:|
-| popularity | 11.63 |
-| genre_before | 45.27 |
-| genre_after | 46.19 |
-| audio | 73.28 |
+| popularity | 9.76 |
+| genre_before | 34.12 |
+| genre_after | 39.43 |
+| audio | 64.69 |
 
 ## Test
 
@@ -87,10 +87,10 @@ Catalog denominator: 28,352 songs. Quality excludes users without relevant targe
 
 | Method | Mean query time (ms) |
 |---|---:|
-| popularity | 11.43 |
-| genre_before | 44.78 |
-| genre_after | 46.15 |
-| audio | 73.16 |
+| popularity | 9.69 |
+| genre_before | 34.35 |
+| genre_after | 38.56 |
+| audio | 65.18 |
 
 ## Limits
 

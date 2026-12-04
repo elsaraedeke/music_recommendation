@@ -13,6 +13,8 @@ from time import perf_counter
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
+from queries.recommend import candidate_query
+
 ROOT = Path(__file__).resolve().parents[1]
 INDEXES = {
     "user_date": ("history_user_played_idx", "CREATE INDEX history_user_played_idx ON public.history(user_id, played_when DESC, history_id DESC)"),
@@ -31,7 +33,14 @@ QUERIES = {
     FROM listens h JOIN public.songs s ON s.track_id=h.track_id
     JOIN public.artists a ON a.artist_id=s.artist_id
     ORDER BY h.played_when DESC,h.history_id DESC""",
-    "genre_recommendations": (ROOT / "queries/genre_candidates.sql").read_text(),
+    "genre_recommendations": candidate_query("genre"),
+    "audio_similarity": candidate_query("audio"),
+}
+QUERY_LABELS = {
+    "dashboard_totals": "Dashboard",
+    "listening_history": "History",
+    "genre_recommendations": "Genre recommendations",
+    "audio_similarity": "Audio similarity",
 }
 
 
@@ -75,7 +84,7 @@ def benchmark(conn, warmups=3, repeats=15):
     if names & {row[1] for row in existing}:
         raise ValueError("Candidate indexes already exist. Use a fresh disposable rebuild.")
     counts = {table: conn.execute(f"SELECT COUNT(*) FROM public.{table}").fetchone()[0]
-              for table in ["users", "songs", "history", "song_genres", "track_likes"]}
+              for table in ["users", "artists", "albums", "genres", "songs", "history", "song_genres", "song_features", "track_likes"]}
     user = conn.execute("SELECT user_id FROM public.history GROUP BY user_id ORDER BY COUNT(*) DESC,user_id LIMIT 1").fetchone()
     if user is None:
         raise ValueError("Load the project's synthetic data before benchmarking.")
@@ -84,9 +93,10 @@ def benchmark(conn, warmups=3, repeats=15):
     sizes = conn.execute("SELECT pg_relation_size('public.history'),pg_indexes_size('public.history')").fetchone()
     settings = {key: conn.execute("SHOW " + key).fetchone()[0] for key in
                 ["work_mem", "shared_buffers", "effective_cache_size", "random_page_cost", "seq_page_cost", "jit"]}
-    for table in ["history", "songs", "artists", "song_genres", "users"]:
+    for table in ["history", "songs", "artists", "song_genres", "song_features", "users"]:
         conn.execute("ANALYZE public." + table)
-    report = {"environment": {"postgres": conn.info.server_version, "python": platform.python_version(),
+    report = {"generated_at_utc": datetime.now(timezone.utc).isoformat(),
+              "environment": {"postgres": conn.info.server_version, "python": platform.python_version(),
                               "system": platform.system(), "architecture": platform.machine(), "settings": settings},
               "counts": counts, "history_heap_bytes": sizes[0], "baseline_history_index_bytes": sizes[1],
               "baseline_indexes": existing, "parameters": params, "warmups": warmups, "repeats": repeats,
@@ -116,16 +126,30 @@ def benchmark(conn, warmups=3, repeats=15):
 
 
 def markdown_report(report):
+    # Read the saved workload, so older three-query reports and future additions
+    # can be rendered without relying on the current module's QUERIES constant.
+    names = list(report["phases"]["baseline"]["queries"])
+    labels = {name: QUERY_LABELS.get(name, name.replace("_", " ").title()) for name in names}
     lines = ["# History index experiment", "",
              f"PostgreSQL {report['environment']['postgres'] // 10000}.{report['environment']['postgres'] % 10000}, "
              f"{report['counts']['history']:,} listening events, one active listener ({report['parameters']['user_id']}). "
              f"Each query used {report['warmups']} warmups and {report['repeats']} timed executions per configuration. "
-             "Times cover query execution and fetching all rows with a warm local database cache. Streamlit caching is excluded.", "",
-             "| Configuration | Dashboard ms | History ms | Genre recommendations ms | Added index bytes |",
-             "|---|---:|---:|---:|---:|"]
+             "Times cover query execution and fetching all rows with a warm local database cache. Streamlit caching is excluded.", ""]
+    if "generated_at_utc" in report:
+        lines += [f"Measured at {report['generated_at_utc']}.", ""]
+    lines += ["| Configuration | " + " | ".join(labels[name] + " ms" for name in names) + " | Added index bytes |",
+              "|---|" + "---:|" * (len(names) + 1)]
     for phase, values in report["phases"].items():
-        medians = [values["queries"][name]["median_ms"] for name in QUERIES]
-        lines.append(f"| {phase} | {medians[0]:.3f} | {medians[1]:.3f} | {medians[2]:.3f} | {sum(values['index_bytes'].values()):,} |")
+        medians = " | ".join(f"{values['queries'][name]['median_ms']:.3f}" for name in names)
+        lines.append(f"| {phase} | {medians} | {sum(values['index_bytes'].values()):,} |")
+    lines += ["", "Timing spread (first and third quartiles of client elapsed time):", "",
+              "| Configuration | Query | Q1 ms | Median ms | Q3 ms |",
+              "|---|---|---:|---:|---:|"]
+    for phase, values in report["phases"].items():
+        for name in names:
+            result = values["queries"][name]
+            lines.append(f"| {phase} | {labels[name]} | {result['q1_ms']:.3f} | "
+                         f"{result['median_ms']:.3f} | {result['q3_ms']:.3f} |")
     def history_nodes(node):
         found = []
         if node.get("Relation Name") == "history" or node.get("Index Name", "").startswith("history_user"):
@@ -133,14 +157,20 @@ def markdown_report(report):
         for child in node.get("Plans", []):
             found.extend(history_nodes(child))
         return found
-    lines += ["", "History access in the query plans:", "", "```text"]
-    for phase in ("baseline", "user_date"):
-        nodes = history_nodes(report["phases"][phase]["queries"]["listening_history"]["plan"]["Plan"])
-        lines.append(phase + ":")
-        for node in nodes:
-            lines.append(f"  {node['Node Type']} {node.get('Index Name', '')}: "
-                         f"rows={node['Actual Rows']}, filtered={node.get('Rows Removed by Filter', 0)}")
-    lines += ["```", "", f"History heap: {report['history_heap_bytes']:,} bytes. "
+    def sort_nodes(node):
+        return ([node["Node Type"]] if "Sort" in node["Node Type"] else []) + [
+            found for child in node.get("Plans", []) for found in sort_nodes(child)]
+    if "listening_history" in names:
+        lines += ["", "History access in the listening-history query plans:", "", "```text"]
+        for phase in ("baseline", "user_date"):
+            plan = report["phases"][phase]["queries"]["listening_history"]["plan"]["Plan"]
+            lines.append(phase + ":")
+            for node in history_nodes(plan):
+                lines.append(f"  {node['Node Type']} {node.get('Index Name', '')}: "
+                             f"rows={node['Actual Rows']}, filtered={node.get('Rows Removed by Filter', 0)}")
+            lines.append("  Sorting: " + (", ".join(sort_nodes(plan)) or "no sort node"))
+        lines += ["```"]
+    lines += ["", f"History heap: {report['history_heap_bytes']:,} bytes. "
               "All configurations returned identical results. The indexes were rolled back. None were deployed. "
               "Small timing differences may be noise. Compare individual indexes before choosing both, and check the plans "
               "to see whether sorting is still needed.", "",

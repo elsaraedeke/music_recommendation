@@ -43,6 +43,20 @@ This loads 28,352 songs, 100 listeners, 17,509 plays, and 729 likes.
 Repeating setup adds no duplicates. Conflicting data stops the import and rolls it back.
 An exported `DATABASE_URL` overrides `.env`. Use `--database-url URL` to select the setup target explicitly.
 
+Apply the selected performance index to the application database after setup:
+
+```bash
+psql "postgresql://localhost/music_recommendation" -X -v ON_ERROR_STOP=1 -1 -f database/indexes.sql
+```
+
+[indexes.sql](database/indexes.sql) adds `(user_id, played_when DESC, history_id DESC)`
+on listening history and can be applied again safely. The December 4 experiment supports
+this choice for dashboard and history filtering with 712 KiB of additional index storage.
+Audio similarity was slower with this index in that run; see the measured tradeoffs in
+[physical_design.md](evaluation/results/physical_design.md).
+`schema.sql` keeps only the baseline constraints and integrity indexes, so setup does
+not automatically install the optional performance index.
+
 ## Run the app
 
 ```bash
@@ -95,16 +109,13 @@ TEST_DATABASE_URL="postgresql://localhost/music_pipeline_test" python -m unittes
 ```
 
 Tests roll back database changes. Without `TEST_DATABASE_URL`, database tests are skipped.
+The suite covers user/date filtering, fractional listening minutes, recommendation cutoffs,
+audio ranking, trigger rejection, failed-import rollback, and atomic saving of recommendation lists.
 
 ## Run evaluation
 
-Measure recommendation quality on the local database:
-
-```bash
-python -m evaluation.recommendations --database-url "postgresql://localhost/music_recommendation"
-```
-
-Test candidate indexes on a separate local database:
+Test candidate indexes on a separate local database. Do not apply `database/indexes.sql`
+to this database; the benchmark refuses to run if either candidate index already exists:
 
 ```bash
 createdb music_benchmark
@@ -112,9 +123,37 @@ python setup_database.py --database-url "postgresql://localhost/music_benchmark"
 python -m evaluation.benchmark --database-url "postgresql://localhost/music_benchmark" --allow-index-changes
 ```
 
-Candidate indexes are rolled back. Results are saved in
+Measure recommendation quality on that same baseline database containing the synthetic listeners:
+
+```bash
+python -m evaluation.recommendations --database-url "postgresql://localhost/music_benchmark"
+```
+
+The physical design experiment compares baseline, user/date, user/track/date, and both
+indexes for dashboard totals, listening history, current genre recommendations, and audio
+similarity. Recommendation SQL is shared with the application. Each query uses three warmups
+and 15 timed executions; timings include execution and fetching all rows. The JSON records
+individual timings, quartiles, full `EXPLAIN (ANALYZE, BUFFERS)` plans, SQL fingerprints,
+parameters, database settings, and index sizes. Result hashes must agree across configurations.
+Candidate indexes are rolled back and verified absent after the experiment.
+
+Quality evaluation compares popularity, original genre, current genre, and audio methods
+using July–August validation and September–October test windows. It reports precision,
+recall, NDCG, catalog coverage, list completeness, and query latency. It runs read-only.
+
+Results are saved in
 [recommendation_quality.md](evaluation/results/recommendation_quality.md),
 [physical_design.md](evaluation/results/physical_design.md), and their matching JSON files.
+Copy-ready Physical Design and Evaluation sections are in
+[report_sections.md](docs/report_sections.md).
+
+Run the seven representative user-specific SQL examples with their default listener/date range:
+
+```bash
+psql "postgresql://localhost/music_benchmark" -X -v ON_ERROR_STOP=1 -f queries/return_data.sql
+```
+
+The file documents optional session settings for choosing another listener, date range, or track.
 
 ## Update an existing database
 
