@@ -289,9 +289,10 @@ def recommendations(user_id, cutoff, liked_ids):
         with st.expander("Options"):
             method = st.selectbox("Recommend by", list(METHODS), format_func=METHODS.get)
             k = st.number_input("Number of songs", min_value=1, max_value=50, value=10)
-            st.caption("Audio similarity finds songs with a similar sound in your favorite genre. "
-                       "Genre preferences use listening patterns. Last.fm plays count once because their duration is unknown. "
-                       "Genre and popular picks fill gaps. Likes don't affect rankings.")
+            st.caption("Audio similarity looks for a similar sound in your favorite genre. "
+                       "Genre preferences follow your listening history. Popularity uses catalog scores. "
+                       "We use genre or popular picks when needed. Last.fm plays count once because their duration is unknown. "
+                       "Likes don't affect recommendations.")
     if generate:
         try:
             with st.spinner("Finding songs…"):
@@ -349,8 +350,8 @@ def recommendations(user_id, cutoff, liked_ids):
     with st.expander("Details"):
         st.write(f"Run ID: {run_id} · Method: {saved_method} · Generated: {generated_at.astimezone(timezone.utc).isoformat()}")
         st.write(f"History cutoff: {saved_cutoff.astimezone(timezone.utc).isoformat()}")
-        st.caption("Order and scores are saved when the list is created. Compare scores only within this list. "
-                   "Choose Find songs to create a new list from your latest listening.")
+        st.caption("Saved rankings and scores stay fixed. Compare scores within the same list. "
+                   "Select Find songs to use your latest listening history.")
         st.dataframe(results[["Rank", "Song", "Artist", "Score", "Track ID"]], hide_index=True)
 
 
@@ -379,8 +380,8 @@ def refresh_data():
 
 def lastfm_import():
     with st.expander("Import Last.fm"):
-        st.caption("Import up to 1,000 recent public plays into a separate listener profile. "
-                   "Only songs that match this catalog are saved. This is a shared demo, not a private account.")
+        st.caption("Import up to 1,000 recent public plays. We save catalog matches in a separate listener profile. "
+                   "Anyone using this demo can view imported profiles.")
         with st.form("lastfm_import"):
             username = st.text_input("Last.fm username", max_chars=100)
             submitted = st.form_submit_button("Import history")
@@ -397,9 +398,9 @@ def lastfm_import():
                 st.success(f"Saved {result['added']} plays. {result['already_imported']} were already imported.")
                 skipped = result["unmatched"] + result["ambiguous"]
                 if skipped:
-                    st.info(f"Skipped {skipped} plays without a unique catalog match "
-                            f"({result['unmatched']} unmatched, {result['ambiguous']} ambiguous).")
-                st.caption("Last.fm does not supply listening duration, so these plays have no minutes or completion percentage.")
+                    st.info(f"Skipped {skipped} plays: {result['unmatched']} had no catalog match "
+                            f"and {result['ambiguous']} matched more than one song.")
+                st.caption("Last.fm doesn't include listening duration, so minutes and completion percentages aren't available.")
             except LastfmError as error:
                 st.error(str(error))
             except (psycopg.Error, ValueError, OSError):
@@ -448,7 +449,7 @@ def main():
         }
         </style>""")
     st.title("Your music")
-    st.caption("Listening stats, recommendations, and favorites. Choose a demo listener or import your Last.fm history.")
+    st.caption("Listening stats, recommendations, and liked songs. Choose a demo listener or import your Last.fm history.")
     lastfm_import()
     try:
         rows = listeners()
@@ -502,7 +503,8 @@ def main():
                 ["Known minutes" if unknown else "Minutes", "Plays", "Songs"], [minutes, totals[1], totals[2]]):
                 column.metric(label, value)
             if unknown:
-                st.caption(f"Listening duration is unavailable for {unknown:,} Last.fm plays. They still count in your activity and recommendations.")
+                st.caption(f"Last.fm doesn't include listening duration for these {unknown:,} plays. "
+                           "They still count in your activity and recommendations.")
             if not totals[1]:
                 st.info("No plays in this date range. Try another range or discover new songs.")
                 st.button("Discover songs", type="primary", on_click=go_to, args=("Discover",))
@@ -534,7 +536,8 @@ def main():
                 st.subheader("Your top 5")
                 track_list(songs.head(5).drop(columns="Minutes"), user_id, liked_ids, "top", (start_date, end_date))
                 with st.expander("More stats"):
-                    st.caption("Plays include partial listens. Songs with multiple playlist genres share their contribution equally.")
+                    st.caption("Plays include partial listens. For songs in multiple playlist genres, "
+                               "we split plays and minutes evenly between those genres.")
                     trend = daily.resample("MS").sum().reset_index()
                     metric = "Events" if unknown else "Minutes"
                     chart = alt.Chart(trend.assign(Month=trend["Date"].dt.strftime("%b %Y"))).mark_line(color=ACCENT, strokeWidth=3, point=True).encode(

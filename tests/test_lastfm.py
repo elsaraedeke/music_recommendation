@@ -1,9 +1,9 @@
 """Last.fm imports use mocked HTTP and an empty localhost test database."""
 
 import io
-import importlib
 import json
 import os
+import runpy
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
@@ -35,20 +35,19 @@ def wire(payload):
 
 class LastfmCommandTests(unittest.TestCase):
     def test_importing_command_does_not_access_api_or_database(self):
-        with patch("lastfm.fetch_recent_tracks") as fetch, patch("db.get_connection") as connect:
-            module = importlib.import_module("import_csv")
-            importlib.reload(module)
+        with patch("urllib.request.urlopen") as fetch, patch("psycopg.connect") as connect:
+            namespace = runpy.run_module("lastfm", run_name="lastfm_import_test")
+            self.assertIn("main", namespace)
             fetch.assert_not_called()
             connect.assert_not_called()
-        importlib.reload(module)
 
     def test_api_failure_stops_command_before_database_access(self):
-        import import_csv
+        import lastfm
         error_output = io.StringIO()
-        with patch.object(import_csv, "fetch_recent_tracks", side_effect=LastfmError("This history is private.")), \
-             patch.object(import_csv, "get_connection") as connect, redirect_stderr(error_output):
+        with patch.object(lastfm, "fetch_recent_tracks", side_effect=LastfmError("This history is private.")), \
+             patch.object(lastfm, "get_connection") as connect, redirect_stderr(error_output):
             with self.assertRaises(SystemExit) as error:
-                import_csv.main(["listener"])
+                lastfm.main(["listener"])
             self.assertEqual(error.exception.code, 1)
             connect.assert_not_called()
         self.assertIn("This history is private.", error_output.getvalue())
@@ -162,13 +161,13 @@ class LastfmImportTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT lastfm_username FROM public.lastfm_accounts").fetchall(), [("listener",)])
 
     def test_command_uses_shared_importer_and_reports_results(self):
-        import import_csv
+        import lastfm
         event = Scrobble("Artist A", "Song A", STAMP)
         events = [event, event, Scrobble("Artist A", "Missing", STAMP), Scrobble("Artist A", "Same title", STAMP)]
         output = io.StringIO()
-        with patch.object(import_csv, "fetch_recent_tracks", return_value=("canonical", events)), \
-             patch.object(import_csv, "get_connection", return_value=nullcontext(self.conn)), redirect_stdout(output):
-            import_csv.main(["Canonical"])
+        with patch.object(lastfm, "fetch_recent_tracks", return_value=("canonical", events)), \
+             patch.object(lastfm, "get_connection", return_value=nullcontext(self.conn)), redirect_stdout(output):
+            lastfm.main(["Canonical"])
         self.assertIn("saved 1 plays. 1 already imported, 1 unmatched, 1 ambiguous", output.getvalue())
         self.assertEqual(self.conn.execute("SELECT lastfm_username FROM public.lastfm_accounts").fetchall(), [("canonical",)])
         self.assertEqual(self.conn.execute("SELECT listened_ms,source FROM public.history").fetchall(), [(None, "lastfm")])

@@ -10,7 +10,7 @@
 
 -- All queries select one listener and a half-open UTC date range [start, end).
 -- Each history row is a play, including partial and unknown-duration listens.
--- SUM ignores unknown listened_ms; minutes represent known listening time only.
+-- SUM ignores unknown listened_ms. Minutes include only known listening time.
 
 -- 1. Dashboard totals: known minutes, plays, distinct tracks and artists.
 SELECT COALESCE(SUM(h.listened_ms), 0) / 60000.0 AS total_min,
@@ -61,7 +61,7 @@ ORDER BY times_played DESC, total_min DESC, a.artist_id
 LIMIT 1;
 
 -- 5. Most-played primary genre. songs.genre_id assigns one genre per track.
--- This alternative counts each event once; the dashboard uses all labels below.
+-- This counts each event once. The dashboard uses all labels below.
 SELECT g.genre_id, g.genre_name, COUNT(*) AS times_played,
        SUM(h.listened_ms) / 60000.0 AS total_min
 FROM public.history h
@@ -77,7 +77,7 @@ LIMIT 1;
 -- 6. Dashboard genre attribution using all labels in song_genres.
 -- Split both known minutes and plays equally across a track's genre labels,
 -- preserving total listening time and event count. Missing labels are Uncategorized.
--- Rounded percentages may not sum to 100; an empty history returns no rows.
+-- Rounded percentages may not sum to 100. An empty history returns no rows.
 WITH listens AS (
     SELECT * FROM public.history
     WHERE user_id = COALESCE(NULLIF(current_setting('music.user_id', true), ''), '341173')::integer

@@ -1,6 +1,4 @@
-"""Siri's genre and audio-feature recommendation query."""
 
-AUDIO_QUERY = """
 WITH listens AS (
     SELECT h.track_id,
            CASE WHEN h.listened_ms IS NULL THEN 1::numeric
@@ -65,4 +63,3 @@ SELECT s.track_id, s.track_name, a.artist_name, s.score
 FROM scored s JOIN public.artists a USING (artist_id)
 ORDER BY s.score DESC, s.track_popularity DESC, s.track_id
 LIMIT %(k)s;
-"""

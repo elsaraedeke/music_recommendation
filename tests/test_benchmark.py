@@ -30,7 +30,7 @@ class BenchmarkTests(unittest.TestCase):
         conn.execute.return_value.fetchall.return_value = rows
         plan = {"Plan": {"Node Type": "Result"}}
         conn.execute.return_value.fetchone.return_value = ([plan],)
-        # Timed executions take 1, 3, and 2 ms; the warmup is not timed.
+        # The warmup is not timed. Recorded executions take 1, 3, and 2 ms.
         with patch("evaluation.benchmark.perf_counter", side_effect=[0, .001, .01, .013, .02, .022]):
             result = measure(conn, "SELECT fixture", {"k": 10}, warmups=1, repeats=3)
         self.assertAlmostEqual(result["median_ms"], 2)

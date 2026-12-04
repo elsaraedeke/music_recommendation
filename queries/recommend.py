@@ -10,9 +10,6 @@ METHOD_VERSIONS = {"genre": "genre_v3", "popularity": "popularity_v1", "audio": 
 def candidate_query(method):
     if method not in METHOD_VERSIONS:
         raise ValueError("Unknown recommendation method")
-    if method == "audio":
-        from detailed_recommendation import AUDIO_QUERY
-        return AUDIO_QUERY
     return Path(__file__).with_name(f"{method}_candidates.sql").read_text()
 
 

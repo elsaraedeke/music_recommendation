@@ -126,8 +126,7 @@ def benchmark(conn, warmups=3, repeats=15):
 
 
 def markdown_report(report):
-    # Read the saved workload, so older three-query reports and future additions
-    # can be rendered without relying on the current module's QUERIES constant.
+    # Saved reports may contain a different set of queries.
     names = list(report["phases"]["baseline"]["queries"])
     labels = {name: QUERY_LABELS.get(name, name.replace("_", " ").title()) for name in names}
     lines = ["# History index experiment", "",

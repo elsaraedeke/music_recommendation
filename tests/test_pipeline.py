@@ -36,7 +36,7 @@ def cleaned_fixture(directory):
 
 
 def prepare_csvs(directory):
-    from cleaning_scripts.normalize_spotify import normalize
+    from pipeline.normalize_catalog import normalize
     cleaned_fixture(directory)
     return normalize(Path(directory))
 
@@ -57,7 +57,7 @@ class NormalizationTests(unittest.TestCase):
                 ("track_a", 1), ("track_a", 2), ("track_b", 1), ("track_c", 2), ("track_d", 1)})
 
     def test_repeated_normalization_is_byte_identical(self):
-        from cleaning_scripts.normalize_spotify import normalize
+        from pipeline.normalize_catalog import normalize
         with tempfile.TemporaryDirectory() as directory:
             prepare_csvs(directory)
             outputs = [path for path in Path(directory).glob("*.csv") if path.name != "spotify_cleaned.csv"]
@@ -66,7 +66,7 @@ class NormalizationTests(unittest.TestCase):
             self.assertEqual(first, {path.name: path.read_bytes() for path in outputs})
 
     def test_invalid_duration_preserves_previous_outputs(self):
-        from cleaning_scripts.normalize_spotify import normalize
+        from pipeline.normalize_catalog import normalize
         with tempfile.TemporaryDirectory() as directory:
             prepare_csvs(directory)
             source = Path(directory, "spotify_cleaned.csv")
@@ -290,7 +290,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         output = io.StringIO()
         with patch('sys.argv', ['setup_database.py', '--upgrade', '--data-dir', str(self.data_dir)]), \
              patch.object(setup_database, 'get_connection', return_value=nullcontext(self.conn)), \
-             patch('seed_data.seed') as seed, redirect_stdout(output):
+             patch('pipeline.seed.seed') as seed, redirect_stdout(output):
             setup_database.main()
             seed.assert_not_called()
         self.assertIn('song_features: 1 new rows', output.getvalue())
@@ -491,7 +491,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT count(*) FROM public.songs").fetchone()[0], 0)
 
     def test_full_setup_failure_rolls_back_schema_catalog_and_seed(self):
-        from seed_data import seed
+        from pipeline.seed import seed
         with self.assertRaisesRegex(RuntimeError, "injected failure"):
             with self.conn.transaction():
                 self.load_catalog()
@@ -501,7 +501,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertIsNone(self.conn.execute("SELECT to_regclass('public.users')").fetchone()[0])
 
     def test_seed_rerun_preserves_unlikes_and_manual_timestamps(self):
-        from seed_data import seed
+        from pipeline.seed import seed
         self.load_catalog()
         first = seed(self.conn)
         self.assertEqual(first["users"], 100)
@@ -516,7 +516,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT liked_when FROM public.track_likes WHERE user_id=%s AND track_id=%s", likes[1]).fetchone()[0], manual_time)
 
     def test_conflicting_synthetic_dataset_is_rejected(self):
-        from seed_data import FIRST_ID, seed
+        from pipeline.seed import FIRST_ID, seed
         self.load_catalog()
         seed(self.conn)
         before = self.conn.execute("SELECT count(*) FROM public.history").fetchone()[0]

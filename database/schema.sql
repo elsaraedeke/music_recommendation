@@ -99,16 +99,6 @@ CREATE TABLE IF NOT EXISTS public.recommendation_items (
     UNIQUE (run_id, rank)
 );
 
--- Original staging table. Current setup imports the cleaned CSVs directly.
-CREATE TABLE IF NOT EXISTS public.spotify_raw (
-    track_id text, track_name text, track_artist text, track_popularity text,
-    track_album_id text, track_album_name text, track_album_release_date text,
-    playlist_name text, playlist_id text, playlist_genre text, playlist_subgenre text,
-    danceability text, energy text, key text, loudness text, mode text,
-    speechiness text, acousticness text, instrumentalness text, liveness text,
-    valence text, tempo text, duration_ms text, release_date_precision text
-);
-
 CREATE OR REPLACE FUNCTION public.check_listen_duration() RETURNS trigger
 LANGUAGE plpgsql VOLATILE AS $$
 DECLARE

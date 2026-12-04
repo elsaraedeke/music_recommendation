@@ -262,7 +262,7 @@ def main():
     parser.add_argument("--upgrade", action="store_true", help="Update tables and add missing audio features. Keeps existing catalog and listener data.")
     parser.add_argument("--role", help="Use this database role for setup, such as project_developers.")
     args = parser.parse_args()
-    from seed_data import seed
+    from pipeline.seed import seed
     connection = psycopg.connect(args.database_url, connect_timeout=15) if args.database_url else get_connection()
     with connection as conn:
         with conn.transaction():
