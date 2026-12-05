@@ -32,7 +32,7 @@ def cleaned_fixture(directory):
     with (Path(directory) / "spotify_cleaned.csv").open("w", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow([*columns, *FEATURES])
-        writer.writerows([(*row, .5, .6, -12, .1, .2, .1, .2, .7, 120) for row in rows])
+        writer.writerows([(*row, .5, .6, -12, .1, .2, .1, .2, .7, 120, 5, 1) for row in rows])
 
 
 def prepare_csvs(directory):
@@ -173,9 +173,9 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
         self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT supported_methods
             CHECK (method='genre_v2' OR method='popularity_v1' OR method='genre_v1'
-                OR method='genre_v3' OR method='audio_v1' OR method='audio_v2')""")
+                OR method='genre_v3' OR method='audio_v1' OR method='audio_v2' OR method='audio_v3')""")
         self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT method_family
-            CHECK (method LIKE 'genre_v%' OR method='popularity_v1' OR method IN ('audio_v1','audio_v2'))""")
+            CHECK (method LIKE 'genre_v%' OR method='popularity_v1' OR method IN ('audio_v1','audio_v2','audio_v3'))""")
         rows = self.conn.execute("SELECT * FROM public.recommendation_runs").fetchall()
         sequence = self.conn.execute("SELECT last_value,is_called FROM public.recommendation_runs_run_id_seq").fetchone()
         validate_schema(self.conn)
@@ -221,20 +221,24 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.load_listener()
         self.conn.execute("ALTER TABLE public.recommendation_runs DROP CONSTRAINT recommendation_runs_method_check")
         self.conn.execute("""ALTER TABLE public.recommendation_runs ADD CONSTRAINT recommendation_runs_method_check
-            CHECK (method IN ('popularity_v1','genre_v1','genre_v2','genre_v3','audio_v1'))""")
-        old_run = self.conn.execute("""INSERT INTO public.recommendation_runs
-            (user_id,method,history_cutoff,requested_k)
-            VALUES (1,'audio_v1','2026-09-01T00:00:00Z',1) RETURNING run_id""").fetchone()[0]
-        self.conn.execute("INSERT INTO public.recommendation_items VALUES (%s,'track_a',1,2.75)", (old_run,))
+            CHECK (method IN ('popularity_v1','genre_v1','genre_v2','genre_v3','audio_v2','audio_v3'))""")
+        old_runs = []
+        for method, score in (("audio_v2", 2.75), ("audio_v3", 2.5)):
+            run_id = self.conn.execute("""INSERT INTO public.recommendation_runs
+                (user_id,method,history_cutoff,requested_k)
+                VALUES (1,%s,'2026-09-01T00:00:00Z',1) RETURNING run_id""", (method,)).fetchone()[0]
+            self.conn.execute("INSERT INTO public.recommendation_items VALUES (%s,'track_a',1,%s)", (run_id, score))
+            old_runs.append((run_id, method, score))
         with self.assertRaisesRegex(ValueError, "README.md"):
             validate_schema(self.conn)
         for _ in range(2):
             initialize_schema(self.conn, upgrade=True)
         new_run = save_recommendations(self.conn, 1, "audio", datetime(2026, 9, 1, tzinfo=timezone.utc), 2)
-        self.assertEqual(self.conn.execute("""SELECT r.method,i.track_id,i.rank,i.score
-            FROM public.recommendation_runs r JOIN public.recommendation_items i USING(run_id)
-            WHERE r.run_id=%s""", (old_run,)).fetchone(), ("audio_v1", "track_a", 1, 2.75))
-        self.assertEqual(self.conn.execute("SELECT method FROM public.recommendation_runs WHERE run_id=%s", (new_run,)).fetchone()[0], "audio_v2")
+        for run_id, method, score in old_runs:
+            self.assertEqual(self.conn.execute("""SELECT r.method,i.track_id,i.rank,i.score
+                FROM public.recommendation_runs r JOIN public.recommendation_items i USING(run_id)
+                WHERE r.run_id=%s""", (run_id,)).fetchone(), (method, "track_a", 1, score))
+        self.assertEqual(self.conn.execute("SELECT method FROM public.recommendation_runs WHERE run_id=%s", (new_run,)).fetchone()[0], "audio_v1")
 
     def test_unknown_duration_is_allowed_only_for_lastfm(self):
         self.load_listener()
@@ -300,6 +304,37 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT listened_ms FROM public.history").fetchall(), [(30000,)])
         self.assertIsNone(self.conn.execute("SELECT 1 FROM public.song_features WHERE track_id='track_b'").fetchone())
 
+    def test_upgrade_backfills_key_and_mode_without_overwriting_existing_features(self):
+        from setup_database import initialize_schema
+        self.load_catalog()
+        self.conn.execute("UPDATE public.song_features SET energy=.95 WHERE track_id='track_a'")
+        self.conn.execute("ALTER TABLE public.song_features DROP COLUMN key, DROP COLUMN mode")
+        before = self.conn.execute("SELECT * FROM public.song_features ORDER BY track_id").fetchall()
+        source = self.data_dir / "spotify_cleaned.csv"
+        data = pd.read_csv(source)
+        data.loc[data.track_id == 'track_a', ['key', 'mode']] = [11, 0]
+        data.to_csv(source, index=False)
+        for _ in range(2):
+            initialize_schema(self.conn, upgrade=True, data_dir=self.data_dir)
+        self.assertEqual([row[:-2] for row in self.conn.execute(
+            "SELECT * FROM public.song_features ORDER BY track_id").fetchall()], before)
+        self.assertEqual(self.conn.execute("SELECT track_id,key,mode FROM public.song_features ORDER BY track_id").fetchall(),
+                         [('track_a', 11, 0), ('track_b', 5, 1), ('track_c', 5, 1), ('track_d', 5, 1)])
+
+    def test_missing_key_and_mode_source_rolls_back_upgrade(self):
+        from setup_database import initialize_schema
+        self.load_catalog()
+        self.conn.execute("ALTER TABLE public.song_features DROP COLUMN key, DROP COLUMN mode")
+        before = self.conn.execute("SELECT * FROM public.song_features ORDER BY track_id").fetchall()
+        source = self.data_dir / "spotify_cleaned.csv"
+        data = pd.read_csv(source)
+        data[data.track_id != 'track_a'].to_csv(source, index=False)
+        with self.assertRaises(ValueError):
+            initialize_schema(self.conn, upgrade=True, data_dir=self.data_dir)
+        self.assertEqual(self.conn.execute("SELECT * FROM public.song_features ORDER BY track_id").fetchall(), before)
+        self.assertEqual(self.conn.execute("""SELECT column_name FROM information_schema.columns
+            WHERE table_schema='public' AND table_name='song_features' AND column_name IN ('key','mode')""").fetchall(), [])
+
     def test_upgrade_command_skips_catalog_files_and_demo_generation(self):
         import setup_database
         self.load_listener()
@@ -326,11 +361,14 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT count(*) FROM public.song_features").fetchone()[0], 4)
         self.assertEqual(import_catalog(self.conn, self.data_dir)["song_features"], 0)
         source = Path(self.data_dir, "spotify_cleaned.csv")
-        data = pd.read_csv(source)
-        for invalid in (float('nan'), float('inf'), 1.1):
-            data.loc[data.track_id == 'track_a', 'energy'] = invalid
+        original = pd.read_csv(source)
+        for feature, invalid in (('energy', float('nan')), ('energy', float('inf')), ('energy', 1.1),
+                                 ('key', 5.5), ('key', 12), ('mode', .5), ('mode', 2)):
+            data = original.copy()
+            data[feature] = data[feature].astype(float)
+            data.loc[data.track_id == 'track_a', feature] = invalid
             data.to_csv(source, index=False)
-            with self.assertRaises((ValueError, psycopg.errors.CheckViolation)):
+            with self.subTest(feature=feature, value=invalid), self.assertRaises((ValueError, psycopg.errors.CheckViolation)):
                 import_catalog(self.conn, self.data_dir)
         self.assertEqual(self.conn.execute("SELECT energy FROM public.song_features WHERE track_id='track_a'").fetchone()[0], .6)
 

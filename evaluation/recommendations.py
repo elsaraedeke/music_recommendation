@@ -134,11 +134,11 @@ def markdown_report(report):
              "The current query counts each full listen equally, weights partial listens by completion, and splits "
              "each listen across its genre labels. It averages genre weights for each candidate and fills remaining "
              "spots with popular unheard songs. It counts only listening time before the cutoff. "
-             "Audio similarity (audio_v2) counts each positive or unknown-duration play once across all genres. "
-             "It selects the three normalized features with the lowest sample standard deviation and sums "
-             "absolute differences from their means divided by their standard deviations. For a constant feature, "
-             "it uses the absolute difference directly. Audio scores are 2 + 1 / (1 + distance), so smaller distances rank higher. "
-             "Fewer than two plays with audio features use the genre or popularity fallback. Songs without features fill remaining places. "
+             "Audio similarity (audio_v1) uses the listener's favorite genre and nine audio features, "
+             "with loudness and tempo scaled to comparable ranges. It weights listens by completion "
+             "and splits each listen across its genre labels. Within the favorite genre, it selects "
+             "the three features with the lowest weighted variance. Songs closest to their weighted "
+             "means rank first by average absolute difference, with genre and popularity fallbacks. "
              "This comparison does not isolate individual changes or repeat earlier model-selection experiments.", "",
              "July–August is the validation window. September–October is the test window. A relevant song was "
              "unheard before the cutoff and played to at least 80% completion before the following window ends. "
@@ -197,7 +197,7 @@ def main():
         conn.read_only = True
         conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         conn.execute("SET LOCAL statement_timeout = '60s'")
-        report = {"model": "genre_v3_and_audio_v2", "server_version": conn.info.server_version}
+        report = {"model": "genre_v3_and_audio_v1", "server_version": conn.info.server_version}
         for phase, cutoff, end in [("validation", "2026-07-01", "2026-09-01"), ("test", "2026-09-01", "2026-11-01")]:
             report[phase] = evaluate(conn, datetime.fromisoformat(cutoff).replace(tzinfo=timezone.utc),
                                      datetime.fromisoformat(end).replace(tzinfo=timezone.utc), args.k)

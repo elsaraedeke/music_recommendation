@@ -65,36 +65,46 @@ class RecommendationTests(unittest.TestCase):
     def recommend(self, method="genre", user=1, cutoff=CUTOFF, k=10):
         return self.conn.execute(candidate_query(method), {"user_id": user, "cutoff": cutoff, "k": k}).fetchall()
 
-    def features(self, track, danceability=0.5, energy=0.5, loudness=-27.5, others=0.5, tempo=150):
+    def features(self, track, danceability=0.5, energy=0.5, loudness=-27.5, others=0.5, tempo=150,
+                 key=None, mode=None):
         self.conn.execute("""INSERT INTO public.song_features
-            (track_id,danceability,energy,loudness,speechiness,acousticness,instrumentalness,liveness,valence,tempo)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (track, danceability, energy, loudness, others, others, others, others, others, tempo))
+            (track_id,danceability,energy,loudness,speechiness,acousticness,instrumentalness,liveness,valence,tempo,key,mode)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (track, danceability, energy, loudness, others, others, others, others, others, tempo,
+             round(others * 10) if key is None else key, int(others >= 0.5) if mode is None else mode))
 
-    def test_audio_ranks_by_standardized_distance_across_genres(self):
-        for track in ("heard_a", "heard_b", "narrow", "wide", "far", "missing"):
+    def test_audio_uses_three_consistent_normalized_features_in_favorite_genre(self):
+        for track in ("heard_a", "heard_b", "close", "far", "missing"):
             self.song(track, popularity=99 if track == "far" else 1)
-        self.song("other_genre", genres=(2,), popularity=0)
-        self.features("heard_a", danceability=0.4, energy=0.2, loudness=-60, others=0, tempo=0)
-        self.features("heard_b", danceability=0.6, energy=0.8, loudness=5, others=1, tempo=300)
-        self.features("narrow", danceability=0.55)
-        self.features("wide", energy=0.6)
-        self.features("far", danceability=0.9, energy=0.9, others=0.9)
+        self.song("other_genre", genres=(2,), popularity=100)
+        self.features("heard_a", danceability=0.4, others=0, tempo=0)
+        self.features("heard_b", danceability=0.6, others=1, tempo=300)
+        self.features("close", others=1, tempo=300)
+        self.features("far", danceability=0.9, energy=0.9, loudness=5)
         self.features("other_genre")
         self.listen("heard_a")
         self.listen("heard_b")
         rows = self.recommend("audio")
-        # A 0.1 energy difference is smaller relative to its spread than 0.05 danceability.
-        self.assertEqual([row[0] for row in rows], ["other_genre", "wide", "narrow", "far", "missing"])
+        self.assertEqual([row[0] for row in rows], ["close", "far", "missing", "other_genre"])
         self.assertEqual(float(rows[0][3]), 3)
-        self.assertAlmostEqual(float(rows[1][3]), 2.80925643, places=7)
+        self.assertAlmostEqual(float(rows[1][3]), 2.56666667, places=7)
         self.assertTrue(all(len(row) == 4 and isfinite(float(row[3])) for row in rows))
-        self.assertTrue(all(row[3] > 2 for row in rows[:-1]))
-        self.assertLessEqual(rows[-1][3], 1)
+        self.assertGreater(rows[1][3], rows[2][3])
         self.assertEqual(rows, self.recommend("audio"))
         self.assertEqual(rows[:2], self.recommend("audio", k=2))
 
-    def test_audio_constant_features_still_penalize_differences(self):
+    def test_audio_uses_nine_features_without_key_and_mode(self):
+        for track in ("heard", "candidate_a", "candidate_b"):
+            self.song(track)
+            self.features(track)
+        self.listen("heard")
+        before = self.recommend("audio")
+        self.conn.execute("""UPDATE public.song_features SET key=11,mode=0
+            WHERE track_id IN ('heard','candidate_b')""")
+        self.assertEqual(before, self.recommend("audio"))
+        self.assertEqual([float(row[3]) for row in before], [3, 3])
+
+    def test_audio_constant_selected_features_still_penalize_differences(self):
         for track in ("heard_a", "heard_b", "close", "far"):
             self.song(track, popularity=99 if track == "far" else 1)
             self.features(track)
@@ -108,21 +118,22 @@ class RecommendationTests(unittest.TestCase):
         rows = self.recommend("audio")
         self.assertEqual([row[0] for row in rows], ["close", "far"])
         self.assertEqual(float(rows[0][3]), 3)
-        self.assertAlmostEqual(float(rows[1][3]), 2.43478261, places=7)
+        self.assertAlmostEqual(float(rows[1][3]), 2.56666667, places=7)
 
-    def test_audio_rounded_score_ties_still_use_the_smaller_distance(self):
+    def test_audio_rounded_score_ties_use_popularity_then_track_id(self):
         for track in ("heard_a", "heard_b", "exact"):
             self.song(track, popularity=0)
             self.features(track)
-        self.song("near", popularity=100)
-        self.features("near", danceability=0.5000000001)
+        for track in ("near_b", "near_a"):
+            self.song(track, popularity=100)
+            self.features(track, danceability=0.5000000001)
         self.listen("heard_a")
         self.listen("heard_b")
         rows = self.recommend("audio")
-        self.assertEqual([row[0] for row in rows], ["exact", "near"])
-        self.assertEqual([float(row[3]) for row in rows], [3, 3])
+        self.assertEqual([row[0] for row in rows], ["near_a", "near_b", "exact"])
+        self.assertEqual([float(row[3]) for row in rows], [3, 3, 3])
 
-    def test_audio_without_genre_labels_keeps_popularity_fallback_below_audio(self):
+    def test_audio_without_genre_labels_falls_back_to_popularity(self):
         for track in ("heard_a", "heard_b", "audio_match"):
             self.song(track, popularity=0)
             self.features(track)
@@ -131,14 +142,11 @@ class RecommendationTests(unittest.TestCase):
         self.listen("heard_b")
         self.conn.execute("DELETE FROM public.song_genres")
         rows = self.recommend("audio")
-        self.assertEqual([row[0] for row in rows], ["audio_match", "missing_features"])
+        self.assertEqual(rows, self.recommend("popularity"))
+        self.assertEqual([row[0] for row in rows], ["missing_features", "audio_match"])
         self.assertTrue(all(isfinite(float(row[3])) for row in rows))
-        self.assertGreater(rows[0][3], 2)
-        self.assertLessEqual(rows[0][3], 3)
-        self.assertGreaterEqual(rows[1][3], 0)
-        self.assertLessEqual(rows[1][3], 1)
 
-    def test_audio_profile_counts_positive_events_equally(self):
+    def test_audio_profile_weights_completion_and_ignores_zero_time(self):
         for track in ("heard_low", "heard_high", "center", "near_high", "zero"):
             self.song(track)
         self.features("heard_low", danceability=0, energy=0, loudness=-60, others=0, tempo=0)
@@ -150,13 +158,17 @@ class RecommendationTests(unittest.TestCase):
         self.listen("heard_high")
         self.listen("zero", listened=0)
         rows = self.recommend("audio")
-        self.assertEqual([row[0] for row in rows], ["center", "near_high"])
-        self.assertEqual(float(rows[0][3]), 3)
+        self.assertEqual([row[0] for row in rows], ["near_high", "center"])
+        self.assertAlmostEqual(float(rows[0][3]), 2.99090909, places=7)
+        self.assertAlmostEqual(float(rows[1][3]), 2.59090909, places=7)
 
     def test_audio_profile_and_exclusions_use_only_this_user_before_cutoff(self):
         for track in ("heard_a", "heard_b", "center", "far"):
             self.song(track)
-            self.features(track, danceability=0.9 if track == "far" else 0.5)
+        self.features("heard_a", danceability=0, energy=0, loudness=-60, others=0, tempo=0)
+        self.features("heard_b", danceability=1, energy=1, loudness=5, others=1, tempo=300)
+        self.features("center")
+        self.features("far", danceability=0.9, energy=0.9, loudness=-1.5, others=0.9, tempo=270)
         self.listen("heard_a")
         self.listen("heard_b")
         rows = self.recommend("audio")
@@ -164,7 +176,6 @@ class RecommendationTests(unittest.TestCase):
         self.listen("far", user=2)
         self.listen("center", played="2026-09-01T00:00:00Z")
         self.listen("far", played="2026-09-03T12:00:00Z")
-        self.conn.execute("INSERT INTO public.song_genres VALUES ('heard_a',2),('center',2)")
         self.assertEqual(rows, self.recommend("audio"))
 
     def test_audio_falls_back_when_history_or_features_are_missing(self):
@@ -177,7 +188,9 @@ class RecommendationTests(unittest.TestCase):
         self.assertEqual(self.recommend("audio"), self.recommend("genre"))
         for track in ("heard", "popular", "match"):
             self.features(track)
-        self.assertEqual(self.recommend("audio"), self.recommend("genre"))
+        rows = self.recommend("audio")
+        self.assertEqual([row[0] for row in rows], ["match", "popular"])
+        self.assertEqual([float(row[3]) for row in rows], [3, 0])
 
     def test_cutoff_clamps_partial_listens_for_genre_and_audio(self):
         self.song("heard_a")
@@ -206,8 +219,9 @@ class RecommendationTests(unittest.TestCase):
             self.features(track)
         self.assertEqual([row[0] for row in self.recommend("genre")], ["candidate_b", "candidate_a"])
         audio = self.recommend("audio")
-        self.assertEqual([row[0] for row in audio], ["candidate_a", "candidate_b"])
-        self.assertEqual([float(row[3]) for row in audio], [3, 3])
+        self.assertEqual([row[0] for row in audio], ["candidate_b", "candidate_a"])
+        self.assertEqual(float(audio[0][3]), 3)
+        self.assertAlmostEqual(float(audio[1][3]), 1 / 3)
         self.assertIsNone(self.conn.execute("""SELECT listened_ms FROM public.history
             WHERE track_id = 'scrobbled'""").fetchone()[0])
 
@@ -322,7 +336,7 @@ class RecommendationTests(unittest.TestCase):
             self.song(track)
             self.features(track)
             self.listen(track)
-        self.assertEqual(METHOD_VERSIONS["audio"], "audio_v2")
+        self.assertEqual(METHOD_VERSIONS["audio"], "audio_v1")
         for method in METHOD_VERSIONS:
             with self.subTest(method=method):
                 expected = self.recommend(method, k=2)

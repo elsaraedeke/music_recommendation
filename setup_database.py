@@ -1,6 +1,7 @@
 """Set up the database without overwriting existing data."""
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,7 +14,7 @@ from queries.recommend import METHOD_VERSIONS
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data" / "cleaned_data"
 FEATURES = ("danceability", "energy", "loudness", "speechiness", "acousticness",
-            "instrumentalness", "liveness", "valence", "tempo")
+            "instrumentalness", "liveness", "valence", "tempo", "key", "mode")
 CATALOG = {
     "artists": ("artist_id", "artist_name"),
     "genres": ("genre_id", "genre_name"),
@@ -36,7 +37,8 @@ REQUIRED_COLUMNS = {
     "albums": {"album_id": "character varying", "album_name": "text", "release_date": "character varying", "artist_id": "integer"},
     "songs": {"track_id": "character varying", "track_name": "character varying", "artist_id": "integer", "track_popularity": "integer", "album_id": "character varying", "genre_id": "integer", "subgenre": "text", "duration_ms": "integer"},
     "song_genres": {"track_id": "character varying", "genre_id": "integer"},
-    "song_features": {"track_id": "character varying", **dict.fromkeys(FEATURES, "double precision")},
+    "song_features": {"track_id": "character varying", **dict.fromkeys(FEATURES, "double precision"),
+                      "key": "integer", "mode": "integer"},
     "lastfm_accounts": {"lastfm_username": "text", "user_id": "integer"},
     "users": {"user_id": "integer", "username": "character varying"},
     "history": {"user_id": "integer", "track_id": "character varying", "played_when": "timestamp with time zone", "history_id": "bigint", "listened_ms": "integer", "source": "text"},
@@ -100,7 +102,7 @@ def validate_schema(conn):
     foreign = {(t, tuple(cols), p, tuple(parent_cols)) for t, kind, cols, p, parent_cols, valid in constraints if kind == "f" and valid}
     if not FOREIGN_KEYS <= foreign:
         raise ValueError(f"Incompatible schema: missing foreign keys: {sorted(FOREIGN_KEYS - foreign)}")
-    for table, minimum in {"albums": 1, "songs": 2, "history": 3, "song_features": 9, "lastfm_accounts": 1, "generation_batches": 1,
+    for table, minimum in {"albums": 1, "songs": 2, "history": 3, "song_features": 11, "lastfm_accounts": 1, "generation_batches": 1,
                            "recommendation_runs": 2, "recommendation_items": 2}.items():
         if sum(t == table and kind == "c" and valid for t, kind, _, _, _, valid in constraints) < minimum:
             raise ValueError(f"Incompatible schema: missing validated CHECK constraints on {table}.")
@@ -117,14 +119,60 @@ def validate_schema(conn):
     # NOT VALID checks still apply to new rows. NULL passes a PostgreSQL CHECK.
     checks = sql.SQL(" AND ").join(
         sql.SQL("({}) IS NOT FALSE").format(sql.SQL(expression)) for expression, _, _ in method_checks)
-    methods = [*METHOD_VERSIONS.values(), "genre_v1", "genre_v2", "audio_v1", "__unsupported__"]
+    methods = [*METHOD_VERSIONS.values(), "genre_v1", "genre_v2", "audio_v2", "audio_v3", "__unsupported__"]
     accepted = conn.execute(sql.SQL("SELECT method, {} FROM unnest({}::text[]) AS candidates(method)").format(
         checks, sql.Literal(methods))).fetchall()
     if any(allowed != (method != "__unsupported__") for method, allowed in accepted):
         raise ValueError(upgrade_message)
 
 
-def initialize_schema(conn, *, upgrade=False):
+def feature_value(value, column):
+    if column not in ("key", "mode"):
+        return float(value)
+    try:
+        number = Decimal(value)
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"Audio feature {column} must contain integers.") from None
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError(f"Audio feature {column} must contain integers.")
+    return int(number)
+
+
+def upgrade_audio_metadata(conn, data_dir):
+    """Fill missing key and mode values without changing existing audio features."""
+    conn.execute("""ALTER TABLE public.song_features
+        ADD COLUMN IF NOT EXISTS key integer,
+        ADD COLUMN IF NOT EXISTS mode integer""")
+    missing = {track: (key, mode) for track, key, mode in conn.execute(
+        "SELECT track_id,key,mode FROM public.song_features WHERE key IS NULL OR mode IS NULL")}
+    if missing:
+        records = {}
+        with (Path(data_dir) / "spotify_cleaned.csv").open(newline="", encoding="utf-8") as stream:
+            reader = csv.DictReader(stream)
+            if not {"track_id", "key", "mode"} <= set(reader.fieldnames or []):
+                raise ValueError("spotify_cleaned.csv must include track_id, key, and mode for the audio update.")
+            for row in reader:
+                track = row["track_id"]
+                if track in missing and track not in records:
+                    records[track] = tuple(existing if existing is not None else feature_value(row[column], column)
+                                           for column, existing in zip(("key", "mode"), missing[track]))
+        if missing.keys() - records.keys():
+            raise ValueError("Missing key or mode metadata for existing songs. Update spotify_cleaned.csv before upgrading.")
+        conn.execute("""UPDATE public.song_features f
+            SET key=COALESCE(f.key,source.key), mode=COALESCE(f.mode,source.mode)
+            FROM unnest(%s::text[],%s::integer[],%s::integer[]) AS source(track_id,key,mode)
+            WHERE f.track_id=source.track_id""",
+            (list(records), [values[0] for values in records.values()], [values[1] for values in records.values()]))
+    conn.execute("""ALTER TABLE public.song_features
+        ALTER COLUMN key SET NOT NULL,
+        ALTER COLUMN mode SET NOT NULL,
+        DROP CONSTRAINT IF EXISTS song_features_key_check,
+        DROP CONSTRAINT IF EXISTS song_features_mode_check,
+        ADD CONSTRAINT song_features_key_check CHECK (key BETWEEN 0 AND 11),
+        ADD CONSTRAINT song_features_mode_check CHECK (mode IN (0, 1))""")
+
+
+def initialize_schema(conn, *, upgrade=False, data_dir=DATA_DIR):
     """Apply and validate the schema in one transaction."""
     with conn.transaction():
         if upgrade:
@@ -142,7 +190,9 @@ def initialize_schema(conn, *, upgrade=False):
                 conn.execute("""ALTER TABLE public.recommendation_runs
                     DROP CONSTRAINT IF EXISTS recommendation_runs_method_check;
                     ALTER TABLE public.recommendation_runs ADD CONSTRAINT recommendation_runs_method_check
-                        CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2', 'genre_v3', 'audio_v1', 'audio_v2'));""", prepare=False)
+                        CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2', 'genre_v3', 'audio_v1', 'audio_v2', 'audio_v3'));""", prepare=False)
+            if conn.execute("SELECT to_regclass('public.song_features')").fetchone()[0]:
+                upgrade_audio_metadata(conn, data_dir)
         elif conn.execute("SELECT to_regclass('public.history')").fetchone()[0]:
             if not conn.execute("""SELECT 1 FROM information_schema.columns
                 WHERE table_schema='public' AND table_name='history' AND column_name='source'""").fetchone():
@@ -168,7 +218,7 @@ def import_features(conn, data_dir, *, missing_only=False):
             if missing is not None and row["track_id"] not in missing:
                 continue
             if row["track_id"] not in seen:
-                records.append((row["track_id"], *(float(row[column]) for column in FEATURES)))
+                records.append((row["track_id"], *(feature_value(row[column], column) for column in FEATURES)))
                 seen.add(row["track_id"])
     if not records:
         if missing_only:
@@ -176,8 +226,9 @@ def import_features(conn, data_dir, *, missing_only=False):
         raise ValueError("No audio features found in spotify_cleaned.csv.")
     stage = sql.Identifier(f"audio_{uuid4().hex}")
     conn.execute(sql.SQL("CREATE TEMP TABLE {} (LIKE public.song_features INCLUDING ALL) ON COMMIT DROP").format(stage))
+    columns = sql.SQL(", ").join(map(sql.Identifier, ("track_id", *FEATURES)))
     with conn.cursor() as cur:
-        with cur.copy(sql.SQL("COPY {} FROM STDIN").format(stage)) as copy:
+        with cur.copy(sql.SQL("COPY {} ({}) FROM STDIN").format(stage, columns)) as copy:
             for row in records:
                 copy.write_row(row)
     differences = sql.SQL(" OR ").join(sql.SQL("t.{} IS DISTINCT FROM s.{}").format(
@@ -185,7 +236,8 @@ def import_features(conn, data_dir, *, missing_only=False):
     if conn.execute(sql.SQL("""SELECT EXISTS (SELECT 1 FROM public.song_features t
         JOIN {} s USING(track_id) WHERE {})""").format(stage, differences)).fetchone()[0]:
         raise ValueError("Conflicting audio features. No imported rows were committed.")
-    return conn.execute(sql.SQL("INSERT INTO public.song_features SELECT * FROM {} ON CONFLICT DO NOTHING").format(stage)).rowcount
+    return conn.execute(sql.SQL("INSERT INTO public.song_features ({}) SELECT {} FROM {} ON CONFLICT DO NOTHING").format(
+        columns, columns, stage)).rowcount
 
 
 def import_catalog(conn, data_dir=DATA_DIR):
@@ -249,7 +301,7 @@ def upgrade_database(conn, data_dir=DATA_DIR):
     """Update tables and add missing audio features without reloading the catalog."""
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(341, 101)")
-        initialize_schema(conn, upgrade=True)
+        initialize_schema(conn, upgrade=True, data_dir=data_dir)
         conn.execute("LOCK TABLE public.songs, public.song_features IN SHARE ROW EXCLUSIVE MODE")
         return {"song_features": import_features(conn, data_dir, missing_only=True)}
 

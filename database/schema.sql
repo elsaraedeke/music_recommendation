@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS public.song_features (
     instrumentalness double precision NOT NULL CHECK (instrumentalness BETWEEN 0 AND 1),
     liveness double precision NOT NULL CHECK (liveness BETWEEN 0 AND 1),
     valence double precision NOT NULL CHECK (valence BETWEEN 0 AND 1),
-    tempo double precision NOT NULL CHECK (tempo BETWEEN 0 AND 300)
+    tempo double precision NOT NULL CHECK (tempo BETWEEN 0 AND 300),
+    key integer NOT NULL CHECK (key BETWEEN 0 AND 11),
+    mode integer NOT NULL CHECK (mode IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS public.users (
     user_id integer PRIMARY KEY,
@@ -85,7 +87,7 @@ CREATE TABLE IF NOT EXISTS public.generation_batches (
 CREATE TABLE IF NOT EXISTS public.recommendation_runs (
     run_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id integer NOT NULL REFERENCES public.users(user_id),
-    method text NOT NULL CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2', 'genre_v3', 'audio_v1', 'audio_v2')),
+    method text NOT NULL CHECK (method IN ('popularity_v1', 'genre_v1', 'genre_v2', 'genre_v3', 'audio_v1', 'audio_v2', 'audio_v3')),
     generated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     history_cutoff timestamptz NOT NULL,
     requested_k integer NOT NULL CHECK (requested_k > 0)

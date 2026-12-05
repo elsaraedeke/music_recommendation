@@ -4,13 +4,14 @@ from datetime import datetime
 from pathlib import Path
 
 
-METHOD_VERSIONS = {"genre": "genre_v3", "popularity": "popularity_v1", "audio": "audio_v2"}
+METHOD_VERSIONS = {"genre": "genre_v3", "popularity": "popularity_v1", "audio": "audio_v1"}
 
 
 def candidate_query(method):
     if method not in METHOD_VERSIONS:
         raise ValueError("Unknown recommendation method")
-    return Path(__file__).with_name(f"{method}_candidates.sql").read_text()
+    filename = "audio_candidate.sql" if method == "audio" else f"{method}_candidates.sql"
+    return Path(__file__).with_name(filename).read_text()
 
 
 def save_recommendations(conn, user_id, method, cutoff, k):

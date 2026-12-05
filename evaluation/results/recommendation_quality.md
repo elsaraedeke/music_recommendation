@@ -1,6 +1,6 @@
 # Recommendation quality
 
-We compare popularity, the original duration-weighted genre query, the current genre query, and audio similarity. The current query counts each full listen equally, weights partial listens by completion, and splits each listen across its genre labels. It averages genre weights for each candidate and fills remaining spots with popular unheard songs. It counts only listening time before the cutoff. Audio similarity (audio_v2) counts each positive or unknown-duration play once across all genres. It selects the three normalized features with the lowest sample standard deviation and sums absolute differences from their means divided by their standard deviations. For a constant feature, it uses the absolute difference directly. Audio scores are 2 + 1 / (1 + distance), so smaller distances rank higher. Fewer than two plays with audio features use the genre or popularity fallback. Songs without features fill remaining places. This comparison does not isolate individual changes or repeat earlier model-selection experiments.
+We compare popularity, the original duration-weighted genre query, the current genre query, and audio similarity. The current query counts each full listen equally, weights partial listens by completion, and splits each listen across its genre labels. It averages genre weights for each candidate and fills remaining spots with popular unheard songs. It counts only listening time before the cutoff. Audio similarity (audio_v1) uses the listener's favorite genre and nine audio features, with loudness and tempo scaled to comparable ranges. It weights listens by completion and splits each listen across its genre labels. Within the favorite genre, it selects the three features with the lowest weighted variance. Songs closest to their weighted means rank first by average absolute difference, with genre and popularity fallbacks. This comparison does not isolate individual changes or repeat earlier model-selection experiments.
 
 July–August is the validation window. September–October is the test window. A relevant song was unheard before the cutoff and played to at least 80% completion before the following window ends. Precision divides hits by K, even for short lists. Recall and binary NDCG use the distinct relevant songs. Quality metrics are averaged equally across users with relevant songs. Other users are counted separately.
 
@@ -15,11 +15,11 @@ History before 2026-07-01T00:00:00+00:00. Future activity before 2026-09-01T00:0
 | all | popularity | 92 / 100 | 2 | 0.2174% | 0.0516% | 0.2362% |
 | all | genre_before | 92 / 100 | 6 | 0.6522% | 0.1295% | 0.7126% |
 | all | genre_after | 92 / 100 | 7 | 0.7609% | 0.1553% | 0.8051% |
-| all | audio | 92 / 100 | 2 | 0.2174% | 0.0777% | 0.1916% |
+| all | audio | 92 / 100 | 8 | 0.8696% | 0.2369% | 0.7180% |
 | warm | popularity | 92 / 93 | 2 | 0.2174% | 0.0516% | 0.2362% |
 | warm | genre_before | 92 / 93 | 6 | 0.6522% | 0.1295% | 0.7126% |
 | warm | genre_after | 92 / 93 | 7 | 0.7609% | 0.1553% | 0.8051% |
-| warm | audio | 92 / 93 | 2 | 0.2174% | 0.0777% | 0.1916% |
+| warm | audio | 92 / 93 | 8 | 0.8696% | 0.2369% | 0.7180% |
 | cold_start | popularity | 0 / 7 | 0 | N/A | N/A | N/A |
 | cold_start | genre_before | 0 / 7 | 0 | N/A | N/A | N/A |
 | cold_start | genre_after | 0 / 7 | 0 | N/A | N/A | N/A |
@@ -32,11 +32,11 @@ Catalog denominator: 28,352 songs. Quality excludes users without relevant targe
 | all | popularity | 100 | 11 | 0.0388% | 100.00% | 10.00 |
 | all | genre_before | 100 | 71 | 0.2504% | 100.00% | 10.00 |
 | all | genre_after | 100 | 71 | 0.2504% | 100.00% | 10.00 |
-| all | audio | 100 | 649 | 2.2891% | 100.00% | 10.00 |
+| all | audio | 100 | 848 | 2.9910% | 100.00% | 10.00 |
 | warm | popularity | 93 | 11 | 0.0388% | 100.00% | 10.00 |
 | warm | genre_before | 93 | 61 | 0.2152% | 100.00% | 10.00 |
 | warm | genre_after | 93 | 61 | 0.2152% | 100.00% | 10.00 |
-| warm | audio | 93 | 639 | 2.2538% | 100.00% | 10.00 |
+| warm | audio | 93 | 838 | 2.9557% | 100.00% | 10.00 |
 | cold_start | popularity | 7 | 10 | 0.0353% | 100.00% | 10.00 |
 | cold_start | genre_before | 7 | 10 | 0.0353% | 100.00% | 10.00 |
 | cold_start | genre_after | 7 | 10 | 0.0353% | 100.00% | 10.00 |
@@ -44,10 +44,10 @@ Catalog denominator: 28,352 songs. Quality excludes users without relevant targe
 
 | Method | Mean query time (ms) |
 |---|---:|
-| popularity | 9.88 |
-| genre_before | 37.18 |
-| genre_after | 41.11 |
-| audio | 85.47 |
+| popularity | 11.71 |
+| genre_before | 37.78 |
+| genre_after | 43.55 |
+| audio | 70.85 |
 
 ## Test
 
@@ -58,11 +58,11 @@ History before 2026-09-01T00:00:00+00:00. Future activity before 2026-11-01T00:0
 | all | popularity | 93 / 100 | 2 | 0.2151% | 0.0765% | 0.2203% |
 | all | genre_before | 93 / 100 | 2 | 0.2151% | 0.0645% | 0.2203% |
 | all | genre_after | 93 / 100 | 2 | 0.2151% | 0.0645% | 0.2203% |
-| all | audio | 93 / 100 | 0 | 0.0000% | 0.0000% | 0.0000% |
+| all | audio | 93 / 100 | 2 | 0.2151% | 0.0556% | 0.2512% |
 | warm | popularity | 92 / 94 | 2 | 0.2174% | 0.0773% | 0.2226% |
 | warm | genre_before | 92 / 94 | 2 | 0.2174% | 0.0652% | 0.2226% |
 | warm | genre_after | 92 / 94 | 2 | 0.2174% | 0.0652% | 0.2226% |
-| warm | audio | 92 / 94 | 0 | 0.0000% | 0.0000% | 0.0000% |
+| warm | audio | 92 / 94 | 2 | 0.2174% | 0.0562% | 0.2540% |
 | cold_start | popularity | 1 / 6 | 0 | 0.0000% | 0.0000% | 0.0000% |
 | cold_start | genre_before | 1 / 6 | 0 | 0.0000% | 0.0000% | 0.0000% |
 | cold_start | genre_after | 1 / 6 | 0 | 0.0000% | 0.0000% | 0.0000% |
@@ -75,11 +75,11 @@ Catalog denominator: 28,352 songs. Quality excludes users without relevant targe
 | all | popularity | 100 | 11 | 0.0388% | 100.00% | 10.00 |
 | all | genre_before | 100 | 76 | 0.2681% | 100.00% | 10.00 |
 | all | genre_after | 100 | 76 | 0.2681% | 100.00% | 10.00 |
-| all | audio | 100 | 567 | 1.9999% | 100.00% | 10.00 |
+| all | audio | 100 | 803 | 2.8323% | 100.00% | 10.00 |
 | warm | popularity | 94 | 11 | 0.0388% | 100.00% | 10.00 |
 | warm | genre_before | 94 | 66 | 0.2328% | 100.00% | 10.00 |
 | warm | genre_after | 94 | 66 | 0.2328% | 100.00% | 10.00 |
-| warm | audio | 94 | 557 | 1.9646% | 100.00% | 10.00 |
+| warm | audio | 94 | 793 | 2.7970% | 100.00% | 10.00 |
 | cold_start | popularity | 6 | 10 | 0.0353% | 100.00% | 10.00 |
 | cold_start | genre_before | 6 | 10 | 0.0353% | 100.00% | 10.00 |
 | cold_start | genre_after | 6 | 10 | 0.0353% | 100.00% | 10.00 |
@@ -87,10 +87,10 @@ Catalog denominator: 28,352 songs. Quality excludes users without relevant targe
 
 | Method | Mean query time (ms) |
 |---|---:|
-| popularity | 9.89 |
-| genre_before | 37.52 |
-| genre_after | 41.82 |
-| audio | 88.19 |
+| popularity | 11.90 |
+| genre_before | 38.45 |
+| genre_after | 44.29 |
+| audio | 71.27 |
 
 ## Limits
 

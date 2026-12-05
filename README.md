@@ -27,19 +27,17 @@ python -m streamlit run app.py
 
 Choose a listener to see their activity, find songs, or manage likes.
 
-Audio similarity compares three consistent audio traits from the listener's history across all genres.
-It sums each difference from the listener's average divided by the trait's standard deviation.
-Constant traits use the difference directly. Fewer than two plays with audio features use genre or popular picks.
+Audio similarity uses the [original app query](queries/audio_candidate.sql) (`audio_v1`). It prioritizes the listener's favorite genre and compares songs using three consistent audio traits. The profile weights listens by completion and scales loudness and tempo. Genre preferences and popularity fill remaining places.
 
 ### Update an existing database
 
-Run this as the table owner to enable the updated audio method (`audio_v2`):
+Run this as the table owner when an existing database needs schema updates:
 
 ```bash
 python setup_database.py --upgrade --role project_developers
 ```
 
-Omit `--role project_developers` if you connect as the owner directly. The update keeps existing data, including earlier recommendation lists, and adds missing audio features. Pulling Git changes does not update PostgreSQL.
+Omit `--role project_developers` if you connect as the owner directly. The update keeps existing data, including earlier recommendation lists, and fills missing audio features, key, and mode from the included catalog. Pulling Git changes does not update PostgreSQL.
 
 ## Run with a new local database
 
